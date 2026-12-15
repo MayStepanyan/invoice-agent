@@ -1,0 +1,25 @@
+name: ap_invoice
+templates:
+  classic: templates/classic.html.j2
+  compact: templates/compact.html.j2
+  masthead: templates/masthead.html.j2
+data: [data/labels.yaml, data/items.yaml, data/buyer.yaml]
+knobs:
+  template: {choice: [classic, compact, masthead]}
+  # vendor and locale are pinned per layout by the generator: one vendor = one layout.
+  vendor: {int: [0, 0]}
+  lang: {const: en}
+  locale: {choice: [en_US, en_GB]}
+  thousands_sep: {choice: [",", ""], weights: [3, 1]}
+  vat_rate:
+    choice: [0.0, 0.0625, 0.08]
+    when: {locale: en_GB, then: {const: 0.2}}
+  currency_style: {choice: [code, symbol]}
+  currency_side: {choice: [before, after]}
+  # Where the PO number sits; footer and header_line are the quirks vendor memory should learn.
+  po_place: {choice: [meta, header_line, footer], weights: [6, 2, 2]}
+  # The vendor's own order number, a decoy an extractor may mistake for the PO.
+  decoy_order_ref: {bool: 0.3}
+  show_due: {bool: 0.7}
+  n_lines: {int: [1, 8]}
+name_pattern: "{vendor:03}_{template}"

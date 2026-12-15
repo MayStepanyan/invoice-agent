@@ -1,0 +1,4 @@
+# The company receiving the invoices: every invoice is billed to it.
+name: Harbor Lane Manufacturing Ltd.
+address: "14 Quayside Road\nBristol BS1 4QA, United Kingdom"
+vat_id: GB284113906

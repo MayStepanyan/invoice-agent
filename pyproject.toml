@@ -1,0 +1,42 @@
+[project]
+name = "invoice-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "mayis", email = "mayisstepanyan97@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "anthropic>=2.20.0",
+    "pillow>=13.0.0",
+    "pydantic>=2.14.4",
+    "pymupdf>=2.2",
+    "pytesseract>=0.3.13",
+]
+
+[project.scripts]
+invoice-agent = "invoice_agent:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+demo = [
+    "gradio>=6.33.0",
+]
+dev = [
+    "pytest>=9.2.0",
+]
+synthetic = [
+    "formfill[layout]",
+]
+
+[tool.uv.sources]
+formfill = { git = "ssh://git@github.com/MayStepanyan/formfill.git", rev = "a60fc30113661d592e278ae3b71305b472e93eeb" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

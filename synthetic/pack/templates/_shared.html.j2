@@ -1,0 +1,88 @@
+{# Blocks shared by every template. data.vendors is injected by synthetic/generate.py. #}
+{% set vendor = data.vendors[knobs.vendor] %}
+{% set meta = {"section": "metadata"} %}
+{% set money = {"dp": 2, "unit": vendor.currency} %}
+{% set symbols = {"USD": "$", "GBP": "£", "EUR": "€"} %}
+{% set currency_text = vendor.currency if knobs.currency_style == "code" else symbols[vendor.currency] %}
+{# US vendors print sales tax and an EIN; UK and EU vendors print VAT. #}
+{% set us = vendor.currency == "USD" %}
+{% set amount_refs = [] %}
+{% for i in range(knobs.n_lines) %}{% do amount_refs.append("line%d.amount" % i) %}{% endfor %}
+
+{% macro vendor_block() %}
+<div>
+  {{ slot("vendor.name", dict(meta, type="static", text=vendor.name, key="vendor_name"), 280, cls="vendor-name") }}<br>
+  {{ slot("vendor.address", dict(meta, type="static", text=vendor.address, key="vendor_address"), 280, 30) }}<br>
+  <span class="small">{{ label("tax_id_us" if us else "vat_id") }}: </span>{{ slot("vendor.tax_id", dict(meta, type="static", text=vendor.tax_id, key="vendor_tax_id"), 120) }}
+</div>
+{% endmacro %}
+
+{% macro po_slot() %}
+{{ slot("po", dict(meta, type="pattern", template=vendor.po_style, key="po_number", optional_prob=0.04), 110) }}
+{% endmacro %}
+
+{% macro meta_block() %}
+<table>
+  <tr><td>{{ label("number") }}</td><td>{{ slot("invoice.number", dict(meta, type="pattern", template=vendor.invoice_pattern, key="invoice_number"), 120) }}</td></tr>
+  <tr><td>{{ label("date") }}</td><td>{{ slot("invoice.date", dict(meta, type="date", start="2025-01-01", end="2026-11-30", key="invoice_date"), 110) }}</td></tr>
+  {% if knobs.show_due %}
+  <tr><td>{{ label("due") }}</td><td>{{ slot("invoice.due", dict(meta, type="date", relative_to="invoice.date", offset_days=[14, 60], key="due_date"), 110) }}</td></tr>
+  {% endif %}
+  {% if knobs.po_place == "meta" %}
+  <tr><td>{{ label("po") }}</td><td>{{ po_slot() }}</td></tr>
+  {% endif %}
+  {% if knobs.decoy_order_ref %}
+  <tr><td>{{ label("order_ref") }}</td><td>{{ slot("order_ref", dict(meta, type="pattern", template=vendor.order_ref_pattern, key="vendor_order_ref"), 110) }}</td></tr>
+  {% endif %}
+</table>
+{% endmacro %}
+
+{% macro bill_to_block() %}
+<div>
+  <div class="muted small">{{ label("bill_to") }}</div>
+  {{ slot("buyer.name", dict(meta, type="static", text=data.buyer.name, key="buyer_name"), 260) }}<br>
+  {{ slot("buyer.address", dict(meta, type="static", text=data.buyer.address, key="buyer_address"), 260, 30) }}
+</div>
+{% endmacro %}
+
+{% macro po_header_line() %}
+{% if knobs.po_place == "header_line" %}
+<div><b>{{ label("po") }}:</b> {{ po_slot() }}</div>
+{% endif %}
+{% endmacro %}
+
+{% macro lines_table() %}
+<table class="grid">
+  <tr><th>{{ label("description") }}</th><th class="num">{{ label("amount") }} ({{ vendor.currency }})</th></tr>
+  {% for i in range(knobs.n_lines) %}
+  <tr>
+    <td>{{ slot("line%d.description" % i, {"type": "choice", "options": data["items"]["en"], "key": "line_description", "section": "line"}, 300) }}</td>
+    <td class="num">{{ slot("line%d.amount" % i, dict(money, type="float", min=20, max=999.99, key="line_amount", section="line"), 90) }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endmacro %}
+
+{% macro amount_cell(slot_id, spec, key) %}
+{% set number = slot(slot_id, dict(money, thousands_sep=knobs.thousands_sep, key=key, section="total", **spec), 90) %}
+{% if key == "total_amount" %}
+{% set cur = slot("currency", dict(meta, type="static", text=currency_text, key="currency", align="right" if knobs.currency_side == "before" else "left"), 34) %}
+{{ cur if knobs.currency_side == "before" else "" }}{{ number }}{{ cur if knobs.currency_side == "after" else "" }}
+{% else %}{{ number }}{% endif %}
+{% endmacro %}
+
+{% macro totals_block() %}
+<table class="grid" style="width:80mm;margin-left:auto">
+  <tr><td>{{ label("net") }}</td><td class="num">{{ amount_cell("net", {"type": "derived", "op": "sum", "refs": amount_refs}, "subtotal") }}</td></tr>
+  <tr><td>{{ label("sales_tax" if us else "vat") }} {{ fmt(knobs.vat_rate * 100, 2 if (knobs.vat_rate * 100) % 1 else 0) }}%</td><td class="num">{{ amount_cell("vat", {"type": "derived", "op": "scale", "refs": ["net"], "factor": knobs.vat_rate}, "tax_amount") }}</td></tr>
+  {# total = net + vat, not net × (1 + rate), so the printed numbers always add up to the cent #}
+  <tr><td><b>{{ label("total") }}</b></td><td class="num">{{ amount_cell("total", {"type": "derived", "op": "sum", "refs": ["net", "vat"]}, "total_amount") }}</td></tr>
+</table>
+{% endmacro %}
+
+{% macro footer() %}
+<div class="small" style="position:absolute;bottom:var(--margin);left:var(--margin);right:var(--margin)">
+  {% if knobs.po_place == "footer" %}{{ label("po_footer") }}: {{ po_slot() }}<br>{% endif %}
+  {{ label("terms") }}
+</div>
+{% endmacro %}

@@ -1,0 +1,18 @@
+{% import "templates/_shared.html.j2" as shared with context %}
+{% call page() %}
+  <div class="band">{{ label("title") }}</div>
+  <div style="height:4mm"></div>
+  {% for part in shuffle("header", [shared.vendor_block, shared.meta_block, shared.bill_to_block]) %}
+    {% call block(part.name) %}{{ part() }}{% endcall %}
+    <div style="height:3mm"></div>
+  {% endfor %}
+  {{ shared.po_header_line() }}
+  {% if variant("lines", ["plain", "boxed"]) == "plain" %}
+    {{ shared.lines_table() }}
+  {% else %}
+    <div class="box">{{ shared.lines_table() }}</div>
+  {% endif %}
+  <div style="height:4mm"></div>
+  {{ shared.totals_block() }}
+  {{ shared.footer() }}
+{% endcall %}

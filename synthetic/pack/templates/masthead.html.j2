@@ -1,0 +1,18 @@
+{% import "templates/_shared.html.j2" as shared with context %}
+{% call page() %}
+  <div class="masthead">
+    {% call block("vendor") %}{{ shared.vendor_block() }}{% endcall %}
+    <h1 class="accent">{{ label("title") }}</h1>
+  </div>
+  <div style="height:8mm"></div>
+  <div class="row">
+    <div class="col">{% call block("bill_to") %}{{ shared.bill_to_block() }}{% endcall %}</div>
+    {% call block("meta") %}<div class="box">{{ shared.meta_block() }}</div>{% endcall %}
+  </div>
+  <div style="height:8mm"></div>
+  {{ shared.po_header_line() }}
+  {% call block("lines") %}{{ shared.lines_table() }}{% endcall %}
+  <div style="height:5mm"></div>
+  {% call block("totals") %}{{ shared.totals_block() }}{% endcall %}
+  {{ shared.footer() }}
+{% endcall %}
