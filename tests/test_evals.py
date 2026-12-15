@@ -3,7 +3,7 @@ import pytest
 from evals.compare import regressions
 from evals.costs import call_cost, percentile, summarize
 from evals.extraction import FIELDS, iou, matches, report, same_place, score
-from invoice_agent.extract import RawFields
+from invoice_agent.reading.llm import RawFields
 
 
 def test_iou() -> None:
@@ -36,9 +36,22 @@ def test_same_place() -> None:
     assert not same_place((501, 457, 541, 469), (535, 457, 541, 469))  # "2239.56 €" for "€"
 
 
-def row(doc_id: str, wrong: tuple[str, ...] = (), valid: bool | None = True, calls: list[dict] | None = None) -> dict:
+def row(
+    doc_id: str,
+    wrong: tuple[str, ...] = (),
+    valid: bool | None = True,
+    calls: list[dict] | None = None,
+) -> dict:
     fields = {f: {"correct": f not in wrong, "located": True, "predicted": "x"} for f in FIELDS}
-    return {"doc_id": doc_id, "kind": "digital", "valid": valid, "fields": fields, "prompt_version": "v1", "calls": calls or [], "seconds": 1.0}
+    return {
+        "doc_id": doc_id,
+        "kind": "digital",
+        "valid": valid,
+        "fields": fields,
+        "prompt_version": "v1",
+        "calls": calls or [],
+        "seconds": 1.0,
+    }
 
 
 def test_no_regression_when_equal_or_better() -> None:
@@ -102,7 +115,10 @@ def test_summarize_refuses_runs_without_usage() -> None:
 def test_report_breaks_down_by_severity_and_held_out_only_when_labelled() -> None:
     old = [row("a"), row("b", wrong=("po_number",))]
     assert "clean acc" not in report(old) and "held out" not in report(old)
-    new = [row("a") | {"severity": "clean", "held_out": False}, row("b", wrong=("po_number",)) | {"severity": "awful", "held_out": True}]
+    new = [
+        row("a") | {"severity": "clean", "held_out": False},
+        row("b", wrong=("po_number",)) | {"severity": "awful", "held_out": True},
+    ]
     text = report(new)
     assert text.index("clean acc") < text.index("awful acc")
     assert "seen acc" in text and "held out acc" in text
@@ -112,8 +128,17 @@ def test_report_breaks_down_by_severity_and_held_out_only_when_labelled() -> Non
 def test_score_carries_severity_and_held_out() -> None:
     fields = {f: {"value": None, "text": None, "bbox": None, "page": None} for f in FIELDS}
     record = {"doc_id": "a", "kind": "scanned", "fields": fields}
-    raw = RawFields(po_number=None, invoice_number=None, vendor_name=None, currency=None, total_amount=None)
+    raw = RawFields(
+        po_number=None,
+        invoice_number=None,
+        vendor_name=None,
+        currency=None,
+        total_amount=None,
+    )
     assert "severity" not in score(record, raw, {}, None, [])
-    labelled = record | {"degradation": {"severity": "bad", "ops": ["blur"]}, "held_out": True}
+    labelled = record | {
+        "degradation": {"severity": "bad", "ops": ["blur"]},
+        "held_out": True,
+    }
     got = score(labelled, raw, {}, None, [])
     assert (got["severity"], got["held_out"]) == ("bad", True)

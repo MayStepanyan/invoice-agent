@@ -16,7 +16,13 @@ import tempfile
 import time
 from pathlib import Path
 
-from invoice_agent.vendors import FuzzIndex, MilvusIndex, VendorIndex, identify
+from invoice_agent.purchasing import (
+    FuzzyVendorIndex,
+    MilvusVendorIndex,
+    Vendor,
+    VendorIndex,
+    VendorMatcher,
+)
 
 SPELLED = {"Ltd": "Limited", "Inc": "Incorporated", "LLC": "L.L.C.", "PLC": "P.L.C."}
 OCR = [("o", "0"), ("l", "1"), ("rn", "m"), ("e", "c"), ("S", "5"), ("I", "l")]
@@ -59,13 +65,13 @@ def unknown_names(names: list[str], rng: random.Random, n: int) -> list[tuple[st
     return out
 
 
-def evaluate(
-    index: VendorIndex, queries: list[tuple[str, str, str | None]], **limits: float
-) -> dict[str, float]:
+def evaluate(index: VendorIndex, queries: list[tuple[str, str, str | None]], **limits: float) -> dict[str, float]:
     right = wrong = abstain = in_top3 = 0
+    matcher = VendorMatcher(index, **limits)
     start = time.perf_counter()
     for _, query, truth in queries:
-        best, candidates = identify(index, query, **limits)
+        match = matcher.match(query)
+        best, candidates = match.vendor, match.candidates
         if truth and truth in {c.vendor_id for c in candidates}:
             in_top3 += 1
         if best is None:
@@ -91,19 +97,21 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
+    # Plain sqlite3: PurchasingDB would add the agent's tables to the frozen file.
     with sqlite3.connect(args.db) as db:
-        vendors = db.execute("SELECT vendor_id, name FROM vendors ORDER BY vendor_id").fetchall()
+        rows = db.execute("SELECT vendor_id, name, currency FROM vendors ORDER BY vendor_id")
+        vendors = [Vendor(vendor_id=r[0], name=r[1], currency=r[2]) for r in rows]
     rng = random.Random(args.seed)
     queries: list[tuple[str, str, str | None]] = []
-    for vendor_id, name in vendors:
-        queries.append(("exact", name, vendor_id))
-        queries += [(kind, text, vendor_id) for kind, text in variants(name, rng).items()]
-    queries += [(kind, text, None) for kind, text in unknown_names([n for _, n in vendors], rng, n=len(vendors))]
+    for v in vendors:
+        queries.append(("exact", v.name, v.vendor_id))
+        queries += [(kind, text, v.vendor_id) for kind, text in variants(v.name, rng).items()]
+    queries += [(kind, text, None) for kind, text in unknown_names([v.name for v in vendors], rng, n=len(vendors))]
 
     with tempfile.TemporaryDirectory() as tmp:
         indexes: dict[str, VendorIndex] = {
-            "rapidfuzz": FuzzIndex(vendors),
-            "milvus": MilvusIndex(vendors, Path(tmp) / "vendors.db"),
+            "rapidfuzz": FuzzyVendorIndex(vendors),
+            "milvus": MilvusVendorIndex(vendors, Path(tmp) / "vendors.db"),
         }
         kinds = sorted({k for k, _, _ in queries})
         print("loosest limits with no wrong accept (min_score, min_margin -> right, abstain)")
@@ -120,7 +128,9 @@ def main() -> None:
         print(f"{'':<12}{'right':>7}{'wrong':>7}{'abstain':>9}{'top-3':>8}{'ms/q':>8}")
         for label, index in indexes.items():
             r = evaluate(index, queries)
-            print(f"{label:<12}{r['right']:>7}{r['wrong']:>7}{r['abstain']:>9}{r['top3_recall']:>8.1%}{r['ms_per_query']:>8.2f}")
+            print(
+                f"{label:<12}{r['right']:>7}{r['wrong']:>7}{r['abstain']:>9}{r['top3_recall']:>8.1%}{r['ms_per_query']:>8.2f}"
+            )
         print("\nwrong accepts by kind of query")
         print(f"{'':<18}" + "".join(f"{k:>12}" for k in indexes))
         for kind in kinds:

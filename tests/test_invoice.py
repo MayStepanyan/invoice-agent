@@ -4,11 +4,17 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from invoice_agent.schema import Invoice, canonical_po, normalize_vendor
+from invoice_agent.domain.invoice import Invoice, canonical_po, normalize_vendor
 
 
 def located(value: Any, text: str | None = None) -> dict[str, Any]:
-    return {"value": value, "text": text or str(value), "page": 1, "bbox": (0, 0, 10, 10), "confidence": 1.0}
+    return {
+        "value": value,
+        "text": text or str(value),
+        "page": 1,
+        "bbox": (0, 0, 10, 10),
+        "confidence": 1.0,
+    }
 
 
 def fields(**overrides: Any) -> dict[str, Any]:
@@ -52,7 +58,15 @@ def test_invalid_fields(override: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize(
     ("text", "expected"),
-    [("PO-551203", "PO-551203"), ("PO 551203", "PO-551203"), ("PO551203", "PO-551203"), ("551203", "PO-551203"), ("PO #551203", "PO-551203"), ("n/a", None), ("", None)],
+    [
+        ("PO-551203", "PO-551203"),
+        ("PO 551203", "PO-551203"),
+        ("PO551203", "PO-551203"),
+        ("551203", "PO-551203"),
+        ("PO #551203", "PO-551203"),
+        ("n/a", None),
+        ("", None),
+    ],
 )
 def test_canonical_po(text: str, expected: str | None) -> None:
     assert canonical_po(text) == expected

@@ -7,8 +7,8 @@ import pytest
 from conftest import needs_tesseract
 
 from evals.extraction import FIELDS, same_place
-from invoice_agent.document import Source, load
-from invoice_agent.locate import LABELS, locate
+from invoice_agent.reading.document import TextSource, load_document
+from invoice_agent.reading.locate import FIELD_LABELS, search_field
 
 DATA = Path(__file__).parents[1] / "data" / "synthetic"
 pytestmark = pytest.mark.skipif(not (DATA / "labels.jsonl").exists(), reason="no generated data")
@@ -22,8 +22,8 @@ def records(kind: str) -> list[dict]:
 def located_share(kind: str) -> float:
     hits = total = 0
     for record in records(kind):
-        document = load(DATA / record["file"])
-        assert all(p.source is (Source.TEXT_LAYER if kind == "digital" else Source.OCR) for p in document.pages)
+        document = load_document(DATA / record["file"])
+        assert all(p.source is (TextSource.TEXT_LAYER if kind == "digital" else TextSource.OCR) for p in document.pages)
         found = {}
         for field in sorted(FIELDS, key=lambda f: f != "total_amount"):
             label = record["fields"].get(field)
@@ -31,7 +31,7 @@ def located_share(kind: str) -> float:
                 continue
             total += 1
             near = found.get("total_amount") if field == "currency" else None
-            location = found[field] = locate(label["text"], document, LABELS[field], near)
+            location = found[field] = search_field(label["text"], document, FIELD_LABELS[field], near)
             hits += bool(location and location.page == label["page"] and same_place(location.bbox, tuple(label["bbox"])))
     return hits / total
 

@@ -46,3 +46,6 @@ formfill = { git = "ssh://git@github.com/MayStepanyan/formfill.git", rev = "a60f
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+
+[tool.ruff]
+line-length = 120

@@ -3,13 +3,35 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from invoice_agent.graph import Context, build, start
-from tests.test_pipeline import ALL_CITED, GOOD, Fake
+from invoice_agent.agent import (
+    InvoiceState,
+    InvoiceWorkflow,
+    memory_checkpointer,
+    new_invoice,
+)
+from invoice_agent.reading.llm import RawFields
+from invoice_agent.reading.locate import LocateMethod, Location
+from invoice_agent.reading.reader import Extraction
+from tests.test_reader import ALL_CITED, GOOD, Fake
 
-CITED = {"page": 1, "bbox": [0, 0, 10, 10], "word_confidence": 1.0, "method": "cited", "matches": True}
+CITED = Location(
+    page=1,
+    bbox=(0, 0, 10, 10),
+    word_confidence=1.0,
+    method=LocateMethod.CITED,
+    matches=True,
+)
+
+
+def read_state(doc_id: str, locations: dict[str, Location] | None = None, **fields: str | None) -> InvoiceState:
+    """State with fields already read, all cited exactly, so confidence is 1.0."""
+    raw = {**GOOD.model_dump(), "currency": "GBP", "total_amount": "1440.00", **fields}
+    state = new_invoice(doc_id, "unused.pdf")
+    cited = {k: CITED for k in raw if raw[k]} | (locations or {})
+    state.extraction = Extraction(raw=RawFields(**raw), citations=None, locations=cited)
+    return state
 
 
 @pytest.fixture
@@ -46,21 +68,15 @@ def db_path(tmp_path: Path) -> Path:
 class Agent:
     """The graph with one checkpointer, run one doc at a time like the eval does."""
 
-    def __init__(self, db_path: Path, extractor: Any = None) -> None:
-        self.graph = build(checkpointer=InMemorySaver())
-        self.context = Context(db_path=str(db_path), extractor=extractor)
+    def __init__(self, db_path: Path, field_reader: Any = None) -> None:
+        self.graph = InvoiceWorkflow.create(db_path, field_reader).compile(checkpointer=memory_checkpointer())
         self.db_path = db_path
 
     def run(self, doc_id: str, **fields: str | None) -> Any:
-        """Start with read fields that are all cited exactly, so confidence is 1.0."""
-        raw = {**GOOD.model_dump(), "currency": "GBP", "total_amount": "1440.00", **fields}
-        state = {**start(doc_id, "unused.pdf"), "raw": raw, "locations": {k: CITED for k in raw if raw[k]}}
-        return self.invoke(doc_id, state)
+        return self.invoke(doc_id, read_state(doc_id, **fields))
 
     def invoke(self, doc_id: str, payload: Any) -> Any:
-        return self.graph.invoke(
-            payload, {"configurable": {"thread_id": doc_id}}, context=self.context, version="v2"
-        )
+        return self.graph.invoke(payload, {"configurable": {"thread_id": doc_id}}, version="v2")
 
     def resume(self, doc_id: str, **answer: str) -> Any:
         return self.invoke(doc_id, Command(resume=answer))
@@ -82,7 +98,7 @@ def agent(db_path: Path) -> Agent:
 def test_clean_match_is_approved_and_claims_the_po(agent: Agent) -> None:
     out = agent.run("d1")
     assert not out.interrupts
-    assert out.value["decision"] == "approved" and out.value["decided_by"] == "agent"
+    assert out.value.decision == "approved" and out.value.decided_by == "agent"
     assert agent.query("SELECT * FROM po_claims") == [("PO-551203", "d1")]
     assert agent.query("SELECT decision, po_number FROM decisions") == [("approved", "PO-551203")]
 
@@ -107,9 +123,8 @@ def test_checks(agent: Agent, fields: dict[str, str | None], expected: str | Non
 
 
 def test_low_confidence_field_goes_to_review(agent: Agent) -> None:
-    raw = {**GOOD.model_dump(), "currency": "GBP", "total_amount": "1440.00"}
-    locations = {k: CITED for k in raw} | {"total_amount": {**CITED, "word_confidence": 0.3}}
-    out = agent.invoke("d1", {**start("d1", "x.pdf"), "raw": raw, "locations": locations})
+    blurry = CITED.model_copy(update={"word_confidence": 0.3})
+    out = agent.invoke("d1", read_state("d1", locations={"total_amount": blurry}))
     assert reason(out) == "low_confidence"
     assert out.interrupts[0].value["detail"] == "total_amount"
 
@@ -131,7 +146,7 @@ def test_po_stays_claimed_during_review_and_is_freed_on_reject(agent: Agent) -> 
     assert reason(agent.run("d2", invoice_number="INV-2")) == "po_belongs_to_other_vendor_or_invoice"
 
     out = agent.resume("d1", action="reject", reviewer="ann")
-    assert out.value["decision"] == "rejected"
+    assert out.value.decision == "rejected"
     assert agent.query("SELECT * FROM po_claims") == []
     assert not agent.run("d3", invoice_number="INV-3").interrupts
 
@@ -139,7 +154,7 @@ def test_po_stays_claimed_during_review_and_is_freed_on_reject(agent: Agent) -> 
 def test_reviewer_approves_over_a_failed_check(agent: Agent) -> None:
     agent.run("d1", po_number="PO-000004")
     out = agent.resume("d1", action="approve", reviewer="ann")
-    assert out.value["decision"] == "approved"
+    assert out.value.decision == "approved"
     assert agent.query("SELECT po_number, reason, decided_by FROM decisions") == [
         ("PO-000004", "currency_mismatch", "ann")
     ]
@@ -147,9 +162,15 @@ def test_reviewer_approves_over_a_failed_check(agent: Agent) -> None:
 
 def test_correction_reruns_the_checks_and_is_logged_once(agent: Agent) -> None:
     agent.run("d1", vendor_name="Northwind Traders")
-    out = agent.resume("d1", action="correct", reviewer="ann", field="vendor_name", value="Acme Industrial Supply Ltd")
-    assert out.value["decision"] == "approved" and out.value["decided_by"] == "agent"
-    assert out.value["verified"] == ["vendor_name"]
+    out = agent.resume(
+        "d1",
+        action="correct",
+        reviewer="ann",
+        field="vendor_name",
+        value="Acme Industrial Supply Ltd",
+    )
+    assert out.value.decision == "approved" and out.value.decided_by == "agent"
+    assert out.value.verified == ["vendor_name"]
     assert agent.query("SELECT field, old_value, new_value, reviewer FROM corrections") == [
         ("vendor_name", "Northwind Traders", "Acme Industrial Supply Ltd", "ann")
     ]
@@ -158,8 +179,8 @@ def test_correction_reruns_the_checks_and_is_logged_once(agent: Agent) -> None:
 def test_pick_po_when_none_was_printed(agent: Agent) -> None:
     agent.run("d1", po_number=None)
     out = agent.resume("d1", action="pick_po", reviewer="ann", value="PO-551203")
-    assert out.value["decision"] == "approved"
-    assert out.value["invoice"]["po_number"]["confidence"] == 1.0
+    assert out.value.decision == "approved"
+    assert out.value.invoice.po_number.confidence == 1.0
     assert agent.query("SELECT * FROM po_claims") == [("PO-551203", "d1")]
 
 
@@ -177,28 +198,31 @@ def test_invalid_answer_asks_again(agent: Agent) -> None:
 
 
 def test_from_pdf_with_extractor(db_path: Path, digital_pdf: Path) -> None:
-    agent = Agent(db_path, extractor=Fake(GOOD, ALL_CITED))
-    out = agent.invoke("d1", start("d1", digital_pdf))
+    agent = Agent(db_path, field_reader=Fake(GOOD, ALL_CITED))
+    out = agent.invoke("d1", new_invoice("d1", digital_pdf))
     assert not out.interrupts
-    assert out.value["po_number"] == "PO-551203"
-    assert out.value["invoice"]["currency"]["value"] == "GBP"
+    assert out.value.po_number == "PO-551203"
+    assert out.value.invoice.currency.value == "GBP"
 
 
 def test_fuzzy_vendor_name(agent: Agent) -> None:
     out = agent.run("d1", vendor_name="ACME Industrial Suply Ltd.")
-    assert out.value["decision"] == "approved"
-    assert out.value["vendor_match"]["method"] == "fuzzy" and out.value["vendor_id"] == "V1"
+    assert out.value.decision == "approved"
+    assert out.value.vendor_match.method == "fuzzy" and out.value.vendor_id == "V1"
 
 
 def test_ambiguous_vendor_lists_candidates(agent: Agent) -> None:
     out = agent.run("d1", vendor_name="Acme Industrial Supply Gp Ltd")
-    assert {c["vendor_id"] for c in out.interrupts[0].value["candidates"]} >= {"V1", "V3"}
+    assert {c["vendor_id"] for c in out.interrupts[0].value["vendor_candidates"]} >= {
+        "V1",
+        "V3",
+    }
 
 
 def test_po_one_digit_off_matches_when_amount_agrees(agent: Agent) -> None:
     out = agent.run("d1", po_number="PO-551208")
-    assert out.value["decision"] == "approved"
-    assert (out.value["po_number"], out.value["po_match"]) == ("PO-551203", "fuzzy")
+    assert out.value.decision == "approved"
+    assert (out.value.po_number, out.value.po_match) == ("PO-551203", "fuzzy")
 
 
 def test_po_one_digit_off_with_wrong_amount_is_not_matched(agent: Agent) -> None:
@@ -210,19 +234,27 @@ def test_two_fuzzy_hits_go_to_review(agent: Agent) -> None:
     # PO-700002 is one digit from both of Twin Ltd's POs, and 1440.50 is within tolerance of each.
     out = agent.run("d1", vendor_name="Twin Ltd", po_number="PO-700002", total_amount="1440.50")
     assert reason(out) == "no_open_po"
-    assert [c["po_number"] for c in out.interrupts[0].value["candidates"]] == ["PO-700001", "PO-700003"]
+    assert [c["po_number"] for c in out.interrupts[0].value["po_candidates"]] == [
+        "PO-700001",
+        "PO-700003",
+    ]
 
 
 def test_no_po_printed_offers_candidates(agent: Agent) -> None:
     out = agent.run("d1", po_number=None)
-    found = out.interrupts[0].value["candidates"]
-    assert found[0] == {"po_number": "PO-551203", "amount": "1440.00", "currency": "GBP", "within_tolerance": True}
+    found = out.interrupts[0].value["po_candidates"]
+    assert found[0] == {
+        "po_number": "PO-551203",
+        "amount": "1440.00",
+        "currency": "GBP",
+        "within_tolerance": True,
+    }
     assert "PO-000004" not in {c["po_number"] for c in found}  # USD
 
 
 def test_scanned_po_is_reread(agent: Agent, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("invoice_agent.document.reread_region", lambda *a, **k: "PO 551203")
-    raw = {**GOOD.model_dump(), "currency": "GBP", "total_amount": "1440.00", "po_number": "PO 55l2O3"}
-    state = {**start("d1", "x.pdf"), "raw": raw, "locations": {k: CITED for k in raw}, "scanned_pages": [1]}
+    monkeypatch.setattr("invoice_agent.agent.workflow.reread_region", lambda *a, **k: "PO 551203")
+    state = read_state("d1", po_number="PO 55l2O3")
+    state.scanned_pages = [1]
     out = agent.invoke("d1", state)
-    assert (out.value["po_number"], out.value["po_match"]) == ("PO-551203", "reread")
+    assert (out.value.po_number, out.value.po_match) == ("PO-551203", "reread")

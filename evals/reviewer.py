@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from evals.extraction import FIELDS, matches
+from evals.extraction import matches
+from invoice_agent.domain.invoice import INVOICE_FIELDS
 
 NAME = "label-reviewer"
 
@@ -22,7 +23,7 @@ def read_text(fields: dict[str, Any] | None, field: str) -> str | None:
 def misread(record: dict[str, Any], fields: dict[str, Any] | None) -> list[str]:
     """Fields whose read text does not mean the labelled value."""
     wrong = []
-    for field in FIELDS:
+    for field in INVOICE_FIELDS:
         label = record["fields"].get(field)
         expected = label["value"] if label and label.get("text") else None
         if not matches(field, read_text(fields, field), expected):
@@ -32,12 +33,21 @@ def misread(record: dict[str, Any], fields: dict[str, Any] | None) -> list[str]:
 
 def answer(record: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
     """One resume answer for an interrupt on the invoice `record` describes."""
-    for field in misread(record, request["fields"]):
+    for field in misread(record, request["invoice"] or request["read"]):
         label = record["fields"].get(field)
-        if label is None:  # read a value the invoice does not print; there is no "clear" action
+        if label is None:  # read a value the invoice doesn't print; there is no "clear" action
             continue
         if field == "po_number" and record["expected"]["po_number"]:
-            return {"action": "pick_po", "reviewer": NAME, "value": record["expected"]["po_number"]}
-        return {"action": "correct", "reviewer": NAME, "field": field, "value": label["text"]}
+            return {
+                "action": "pick_po",
+                "reviewer": NAME,
+                "value": record["expected"]["po_number"],
+            }
+        return {
+            "action": "correct",
+            "reviewer": NAME,
+            "field": field,
+            "value": label["text"],
+        }
     action = "approve" if record["expected"]["decision"] == "auto_approve" else "reject"
     return {"action": action, "reviewer": NAME}

@@ -3,7 +3,7 @@
     uv run python -m evals.compare data/runs/<released run>.jsonl data/runs/<candidate run>.jsonl
 
 Exits 1 when the candidate's share of correct or located values drops on any field, or its share of valid
-invoices drops; see the release rule in `invoice_agent.prompts`. Both runs must cover the same invoices.
+invoices drops; see the release rule in `invoice_agent.reading.prompts`. Both runs must cover the same invoices.
 """
 
 from __future__ import annotations
@@ -25,7 +25,11 @@ def load_run(path: Path) -> list[dict[str, Any]]:
 
 def shares(rows: list[dict[str, Any]]) -> dict[str, float]:
     """Keys like "total_amount correct", plus "valid invoice" when the run builds invoices."""
-    out = {f"{field} {metric}": sum(r["fields"][field][metric] for r in rows) / len(rows) for field in FIELDS for metric in METRICS}
+    out = {
+        f"{field} {metric}": sum(r["fields"][field][metric] for r in rows) / len(rows)
+        for field in FIELDS
+        for metric in METRICS
+    }
     if all(r["valid"] is not None for r in rows):
         out["valid invoice"] = sum(r["valid"] for r in rows) / len(rows)
     return out
@@ -40,7 +44,9 @@ def regressions(base: list[dict[str, Any]], candidate: list[dict[str, Any]]) -> 
     if sorted(r["doc_id"] for r in base) != sorted(r["doc_id"] for r in candidate):
         raise ValueError("runs cover different invoices")
     before, after = shares(base), shares(candidate)
-    found = [f"{key}: {before[key]:.1%} -> {after.get(key, 0.0):.1%}" for key in before if after.get(key, 0.0) < before[key]]
+    found = [
+        f"{key}: {before[key]:.1%} -> {after.get(key, 0.0):.1%}" for key in before if after.get(key, 0.0) < before[key]
+    ]
     by_id = {r["doc_id"]: r for r in base}
     for row in candidate:
         for field in FIELDS:
@@ -52,7 +58,10 @@ def regressions(base: list[dict[str, Any]], candidate: list[dict[str, Any]]) -> 
 
 def table(base: list[dict[str, Any]], candidate: list[dict[str, Any]]) -> str:
     before, after = shares(base), shares(candidate)
-    names = (base[0].get("prompt_version", "?"), candidate[0].get("prompt_version", "?"))
+    names = (
+        base[0].get("prompt_version", "?"),
+        candidate[0].get("prompt_version", "?"),
+    )
     lines = [f"{'':<24}{names[0]:>10}{names[1]:>10}"]
     lines += [f"{key:<24}{before[key]:>10.1%}{after.get(key, 0.0):>10.1%}" for key in before]
     return "\n".join(lines)

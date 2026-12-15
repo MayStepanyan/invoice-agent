@@ -7,12 +7,12 @@ from typing import Any
 import pytest
 from conftest import one_page, word
 
-from invoice_agent import prompts
-from invoice_agent.extract import (
-    MODEL,
+from invoice_agent.reading import prompts
+from invoice_agent.reading.llm import (
+    DEFAULT_MODEL,
     Citation,
     Citations,
-    ClaudeExtractor,
+    ClaudeFieldReader,
     RawFields,
     RefusedError,
     locate_prompt,
@@ -28,7 +28,13 @@ DOC = one_page(
         word("£1,440.00", (12, 20, 40, 30), (1, 0)),
     ]
 )
-FIELDS = RawFields(po_number=None, invoice_number="INV-1", vendor_name="Acme Ltd", currency="£", total_amount="1,440.00")
+FIELDS = RawFields(
+    po_number=None,
+    invoice_number="INV-1",
+    vendor_name="Acme Ltd",
+    currency="£",
+    total_amount="1,440.00",
+)
 CITED = Citations(citations=[Citation(field="invoice_number", word_ids=[2])])
 
 
@@ -68,9 +74,9 @@ def test_locate_prompt_has_numbered_words_and_read_values() -> None:
 
 def test_read_sends_page_image_then_text() -> None:
     client = fake_client(FIELDS)
-    assert ClaudeExtractor(client).read(DOC) == FIELDS
+    assert ClaudeFieldReader(client).read(DOC) == FIELDS
     (call,) = client.messages.calls
-    assert call["model"] == MODEL == "claude-haiku-5-5"
+    assert call["model"] == DEFAULT_MODEL == "claude-haiku-5-5"
     assert call["output_format"] is RawFields
     content = call["messages"][0]["content"]
     image = next(b for b in content if b["type"] == "image")
@@ -80,7 +86,7 @@ def test_read_sends_page_image_then_text() -> None:
 
 def test_locate_asks_for_citations() -> None:
     client = fake_client(CITED)
-    assert ClaudeExtractor(client).locate(DOC, FIELDS, number_words(DOC)) == CITED
+    assert ClaudeFieldReader(client).locate(DOC, FIELDS, number_words(DOC)) == CITED
     (call,) = client.messages.calls
     assert call["output_format"] is Citations
     assert any(b["type"] == "image" for b in call["messages"][0]["content"])
@@ -88,70 +94,77 @@ def test_locate_asks_for_citations() -> None:
 
 def test_refusal_raises() -> None:
     with pytest.raises(RefusedError):
-        ClaudeExtractor(fake_client(None, stop_reason="refusal")).read(DOC)
+        ClaudeFieldReader(fake_client(None, stop_reason="refusal")).read(DOC)
 
 
 def test_missing_output_raises() -> None:
     with pytest.raises(ValueError):
-        ClaudeExtractor(fake_client(None, stop_reason="max_tokens")).read(DOC)
+        ClaudeFieldReader(fake_client(None, stop_reason="max_tokens")).read(DOC)
 
 
 def test_calls_are_recorded_and_taken() -> None:
-    extractor = ClaudeExtractor(fake_client(FIELDS))
-    extractor.read(DOC)
-    (call,) = extractor.take_calls()
-    assert call.model_dump(exclude={"seconds"}) == {"name": "read", "model": MODEL, "input_tokens": 1000, "output_tokens": 50}
+    reader = ClaudeFieldReader(fake_client(FIELDS))
+    reader.read(DOC)
+    (call,) = reader.take_calls()
+    assert call.model_dump(exclude={"seconds"}) == {
+        "name": "read",
+        "model": DEFAULT_MODEL,
+        "input_tokens": 1000,
+        "output_tokens": 50,
+    }
     assert call.seconds >= 0
-    assert extractor.take_calls() == []
+    assert reader.take_calls() == []
 
 
 def test_refused_call_is_recorded() -> None:  # billed all the same
-    extractor = ClaudeExtractor(fake_client(None, stop_reason="refusal"))
+    reader = ClaudeFieldReader(fake_client(None, stop_reason="refusal"))
     with pytest.raises(RefusedError):
-        extractor.read(DOC)
-    assert [c.name for c in extractor.calls] == ["read"]
+        reader.read(DOC)
+    assert [c.name for c in reader.calls] == ["read"]
 
 
 def test_read_plain_sends_the_pdf_only(tmp_path: Path) -> None:
     pdf = tmp_path / "invoice.pdf"
     pdf.write_bytes(b"%PDF-1.7 fake")
     client = fake_client(FIELDS)
-    extractor = ClaudeExtractor(client)
-    assert extractor.read_plain(pdf) == FIELDS
+    reader = ClaudeFieldReader(client)
+    assert reader.read_plain(pdf) == FIELDS
     (call,) = client.messages.calls
     document, text = call["messages"][0]["content"]
     assert base64.standard_b64decode(document["source"]["data"]) == b"%PDF-1.7 fake"
     assert text["type"] == "text"
-    assert [c.name for c in extractor.calls] == ["plain"]
+    assert [c.name for c in reader.calls] == ["plain"]
 
 
-def test_default_prompts_are_the_released_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv(prompts.ENV, raising=False)
-    assert prompts.load().version == prompts.RELEASED
-    assert ClaudeExtractor(fake_client(FIELDS)).prompts.version == prompts.RELEASED
+def test_default_prompts_are_the_released_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(prompts.PROMPT_VERSION_ENV, raising=False)
+    assert prompts.load_prompts().version == prompts.RELEASED
+    assert ClaudeFieldReader(fake_client(FIELDS)).prompts.version == prompts.RELEASED
 
 
 def test_env_and_argument_choose_the_version(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(prompts.ENV, "v1")
-    assert prompts.load().version == "v1"
-    assert ClaudeExtractor(fake_client(FIELDS), prompt_version="v2").prompts.version == "v2"
+    monkeypatch.setenv(prompts.PROMPT_VERSION_ENV, "v1")
+    assert prompts.load_prompts().version == "v1"
+    assert ClaudeFieldReader(fake_client(FIELDS), prompt_version="v2").prompts.version == "v2"
 
 
 @pytest.mark.parametrize("version", ["v999", "../v1", "latest"])
 def test_unknown_version_raises(version: str) -> None:
     with pytest.raises(prompts.UnknownPromptVersionError):
-        prompts.load(version)
+        prompts.load_prompts(version)
 
 
 def test_every_version_loads_and_the_release_exists() -> None:
-    assert prompts.versions()[:2] == ["v1", "v2"]
-    assert prompts.RELEASED in prompts.versions()
-    for version in prompts.versions():
-        prompts.load(version)
+    assert prompts.available_versions()[:2] == ["v1", "v2"]
+    assert prompts.RELEASED in prompts.available_versions()
+    for version in prompts.available_versions():
+        prompts.load_prompts(version)
 
 
 def test_v1_is_the_text_before_versioning() -> None:
-    v1 = prompts.load("v1")
+    v1 = prompts.load_prompts("v1")
     digest = {name: hashlib.sha256(getattr(v1, name).encode()).hexdigest() for name in ("read_system", "locate_system")}
     assert digest == {
         "read_system": "8235be1be53bb5eb2c6ca0c8f1d0ef6a18f77af43e0804829e9df097055e98e2",
@@ -170,7 +183,7 @@ def test_v1_is_the_text_before_versioning() -> None:
 
 
 def test_v2_only_changes_the_total_rule() -> None:
-    v1, v2 = prompts.load("v1"), prompts.load("v2")
+    v1, v2 = prompts.load_prompts("v1"), prompts.load_prompts("v2")
     assert v2.model_dump(exclude={"version", "read_system"}) == v1.model_dump(exclude={"version", "read_system"})
     assert "leave out the currency code or symbol" in v2.read_system
 

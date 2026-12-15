@@ -19,29 +19,37 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.tracers.langchain import wait_for_all_tracers
-from langgraph.checkpoint.memory import InMemorySaver
 
-from invoice_agent.graph import Context, State, build, start
+from invoice_agent.agent import (
+    InvoiceState,
+    InvoiceWorkflow,
+    memory_checkpointer,
+    new_invoice,
+)
+from invoice_agent.domain.invoice import INVOICE_FIELDS
+from invoice_agent.reading.llm import RawFields
+from invoice_agent.reading.locate import LocateMethod, Location
+from invoice_agent.reading.reader import Extraction
 
-FIELDS = ("po_number", "invoice_number", "vendor_name", "currency", "total_amount")
 
-
-def from_labels(record: dict[str, Any], data: Path) -> State:
-    """Input state with the printed text and box of every labelled field, as a perfect extractor gives."""
+def from_labels(record: dict[str, Any], data: Path) -> InvoiceState:
+    """Input state carrying the labelled fields, as a perfect reader would return them."""
     fields = record["fields"]
-    raw = {name: fields[name]["text"] if name in fields else None for name in FIELDS}
-    locations = {
-        name: {
-            "page": fields[name]["page"],
-            "bbox": fields[name]["bbox"],
-            "word_confidence": 1.0,
-            "method": "cited",
-            "matches": True,
-        }
-        for name in FIELDS
+    raw = RawFields(**{name: fields[name]["text"] if name in fields else None for name in INVOICE_FIELDS})
+    locations: dict[str, Location | None] = {
+        name: Location(
+            page=fields[name]["page"],
+            bbox=fields[name]["bbox"],
+            word_confidence=1.0,
+            method=LocateMethod.CITED,
+            matches=True,
+        )
+        for name in INVOICE_FIELDS
         if name in fields
     }
-    return {**start(record["doc_id"], data / record["file"]), "raw": raw, "locations": locations}
+    state = new_invoice(record["doc_id"], data / record["file"])
+    state.extraction = Extraction(raw=raw, citations=None, locations=locations)
+    return state
 
 
 def score(record: dict[str, Any], output: Any) -> dict[str, Any]:
@@ -49,7 +57,7 @@ def score(record: dict[str, Any], output: Any) -> dict[str, Any]:
     if output.interrupts:
         decision, reason, po = "review", output.interrupts[0].value["reason"], None
     else:
-        decision, reason, po = "auto_approve", None, output.value.get("po_number")
+        decision, reason, po = "auto_approve", None, output.value.po_number
     approved = decision == "auto_approve"
     return {
         "doc_id": record["doc_id"],
@@ -72,7 +80,11 @@ def score(record: dict[str, Any], output: Any) -> dict[str, Any]:
 
 def report(rows: list[dict[str, Any]]) -> str:
     lines = [summary(rows)]
-    for label, key in [("held out (test-only cases)", "held_out"), ("scan severity", "severity"), ("kind", "kind")]:
+    for label, key in [
+        ("held out (test-only cases)", "held_out"),
+        ("scan severity", "severity"),
+        ("kind", "kind"),
+    ]:
         groups: dict[Any, list[dict[str, Any]]] = defaultdict(list)
         for r in rows:
             groups[r[key]].append(r)
@@ -127,23 +139,29 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "purchasing.sqlite"
         shutil.copy(args.data / "purchasing.sqlite", db)  # the frozen copy is never written
-        graph = build(checkpointer=InMemorySaver())
-        context = Context(db_path=str(db))
+        graph = InvoiceWorkflow.create(db).compile(checkpointer=memory_checkpointer())
         rows = []
         for record in records:
-            state = from_labels(record, args.data) if args.source == "labels" else start(
-                record["doc_id"], args.data / record["file"]
-            )
+            if args.source == "labels":
+                state = from_labels(record, args.data)
+            else:
+                state = new_invoice(record["doc_id"], args.data / record["file"])
             config = {
                 "configurable": {"thread_id": record["doc_id"]},
                 "run_name": f"invoice {record['doc_id']}",
-                "metadata": {"eval": "matching", "split": args.split, "source": args.source},
+                "metadata": {
+                    "eval": "matching",
+                    "split": args.split,
+                    "source": args.source,
+                },
             }
-            output = graph.invoke(state, config, context=context, version="v2")
+            output = graph.invoke(state, config, version="v2")
             rows.append(score(record, output))
             row = rows[-1]
-            print(f"{row['doc_id']}: {row['decision']} {row['reason'] or row['po_number']}"
-                  f"{'' if row['correct'] else '  <- expected ' + (row['expected_reason'] or row['expected'])}")
+            print(
+                f"{row['doc_id']}: {row['decision']} {row['reason'] or row['po_number']}"
+                f"{'' if row['correct'] else '  <- expected ' + (row['expected_reason'] or row['expected'])}"
+            )
 
     args.out.mkdir(parents=True, exist_ok=True)
     out = args.out / f"matching_{args.split}_{args.source}_{datetime.now():%Y%m%d_%H%M%S}.jsonl"

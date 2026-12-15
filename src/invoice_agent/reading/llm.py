@@ -1,5 +1,5 @@
-"""Two model calls per invoice: read the fields from the page images, then cite the words they were
-printed in. Parsing, validation and confidence happen in code.
+"""The two model calls per invoice: read the fields from the page images, then cite the words they
+were printed in. Parsing, validation and confidence happen in code.
 
 Separate calls because one call doing both jobs does each worse, and the split lets code check the
 read value against the cited words.
@@ -16,13 +16,17 @@ import anthropic
 from langsmith import get_current_run_tree, traceable
 from pydantic import BaseModel, Field
 
-from invoice_agent.document import Document
-from invoice_agent.prompts import Prompts
-from invoice_agent.prompts import load as load_prompts
+from invoice_agent.domain.invoice import FieldName
+from invoice_agent.reading.document import Document
+from invoice_agent.reading.prompts import PromptSet, load_prompts
 
-MODEL = "claude-haiku-5-5"
+DEFAULT_MODEL = "claude-haiku-5-5"
 
-FieldName = Literal["po_number", "invoice_number", "vendor_name", "currency", "total_amount"]
+type _CallName = Literal["read", "locate", "plain"]
+
+_PLAIN_SYSTEM = """\
+Read this vendor invoice and return its fields as printed. Use null for a field it does not print.
+"""
 
 
 class RawFields(BaseModel):
@@ -52,7 +56,8 @@ class NumberedWords(BaseModel):
     """Every word of the document shown as `[n]text`, and where each number points."""
 
     text: str
-    words: dict[int, tuple[int, int]]  # number shown to the model -> (page number, index in page.words)
+    # Number shown to the model -> (page number, index in page.words).
+    words: dict[int, tuple[int, int]]
 
 
 def number_words(document: Document) -> NumberedWords:
@@ -70,7 +75,21 @@ def number_words(document: Document) -> NumberedWords:
     return NumberedWords(text="\n\n".join(blocks), words=words)
 
 
-class Extractor(Protocol):
+def read_prompt(document: Document, hints: str | None = None, prompts: PromptSet | None = None) -> str:
+    """Text sent after the page images in the read call; `hints` are notes kept about this vendor."""
+    prompts = prompts or load_prompts()
+    notes = prompts.read_notes.format(hints=hints) if hints else ""
+    return prompts.read.format(notes=notes, text=document.text)
+
+
+def locate_prompt(fields: RawFields, numbered: NumberedWords, prompts: PromptSet | None = None) -> str:
+    """Text sent after the page images in the locate call: the numbered words and the values to cite."""
+    prompts = prompts or load_prompts()
+    values = "\n".join(f"- {name}: {value}" for name, value in fields.model_dump().items() if value is not None)
+    return prompts.locate.format(numbered=numbered.text, values=values)
+
+
+class FieldReader(Protocol):
     """The two model calls; tests swap in a fake."""
 
     def read(self, document: Document, hints: str | None = None) -> RawFields: ...
@@ -82,86 +101,94 @@ class RefusedError(RuntimeError):
     """The model declined to answer."""
 
 
-PLAIN_SYSTEM = """\
-Read this vendor invoice and return its fields as printed. Use null for a field it does not print.
-"""
-
-
-def read_prompt(document: Document, hints: str | None = None, prompts: Prompts | None = None) -> str:
-    """Text sent after the page images in the read call; `hints` are notes kept about this vendor."""
-    prompts = prompts or load_prompts()
-    notes = prompts.read_notes.format(hints=hints) if hints else ""
-    return prompts.read.format(notes=notes, text=document.text)
-
-
-def locate_prompt(fields: RawFields, numbered: NumberedWords, prompts: Prompts | None = None) -> str:
-    """Text sent after the page images in the locate call: the numbered words and the values to cite."""
-    prompts = prompts or load_prompts()
-    values = "\n".join(f"- {name}: {value}" for name, value in fields.model_dump().items() if value is not None)
-    return prompts.locate.format(numbered=numbered.text, values=values)
-
-
-def page_images(document: Document) -> list[dict[str, Any]]:
-    """Content blocks with each page's PNG, labelled by page number."""
-    blocks: list[dict[str, Any]] = []
-    for page in document.pages:
-        blocks.append({"type": "text", "text": f"Image of page {page.number}:"})
-        data = base64.standard_b64encode(page.image).decode()
-        blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}})
-    return blocks
-
-
-class Call(BaseModel):
+class ModelCall(BaseModel):
     """Usage of one API call, for the cost and latency report."""
 
-    name: Literal["read", "locate", "plain"]
+    name: _CallName
     model: str
     input_tokens: int
     output_tokens: int
     seconds: float
 
 
-class ClaudeExtractor:
-    """`Extractor` on the Claude API, with structured outputs for both calls.
+class ClaudeFieldReader:
+    """`FieldReader` on the Claude API, with structured outputs for both calls.
 
     `calls` collects every call's usage until `take_calls`; `prompt_version` None means the released one.
     """
 
     def __init__(
-        self, client: anthropic.Anthropic | None = None, model: str = MODEL, prompt_version: str | None = None
+        self,
+        client: anthropic.Anthropic | None = None,
+        model: str = DEFAULT_MODEL,
+        prompt_version: str | None = None,
     ) -> None:
         self.client = client or anthropic.Anthropic()
         self.model = model
         self.prompts = load_prompts(prompt_version)
-        self.calls: list[Call] = []
+        self.calls: list[ModelCall] = []
 
     def read(self, document: Document, hints: str | None = None) -> RawFields:
-        content = [*page_images(document), {"type": "text", "text": read_prompt(document, hints, self.prompts)}]
-        return self.ask(source=document.path, name="read", system=self.prompts.read_system, content=content, schema=RawFields)
+        prompt = read_prompt(document, hints, self.prompts)
+        return self._ask(
+            source=document.path,
+            name="read",
+            system=self.prompts.read_system,
+            content=[*_page_images(document), {"type": "text", "text": prompt}],
+            schema=RawFields,
+        )
 
     def locate(self, document: Document, fields: RawFields, numbered: NumberedWords) -> Citations:
-        content = [*page_images(document), {"type": "text", "text": locate_prompt(fields, numbered, self.prompts)}]
-        return self.ask(
-            source=document.path, name="locate", system=self.prompts.locate_system, content=content, schema=Citations
+        prompt = locate_prompt(fields, numbered, self.prompts)
+        return self._ask(
+            source=document.path,
+            name="locate",
+            system=self.prompts.locate_system,
+            content=[*_page_images(document), {"type": "text", "text": prompt}],
+            schema=Citations,
         )
 
     def read_plain(self, path: Path) -> RawFields:
         """Baseline for the cost report: the PDF straight to the model, no OCR, word numbers or validation."""
         data = base64.standard_b64encode(path.read_bytes()).decode()
         content = [
-            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}},
+            {
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/pdf",
+                    "data": data,
+                },
+            },
             {"type": "text", "text": "Read the invoice fields."},
         ]
-        return self.ask(source=path, name="plain", system=PLAIN_SYSTEM, content=content, schema=RawFields)
+        return self._ask(
+            source=path,
+            name="plain",
+            system=_PLAIN_SYSTEM,
+            content=content,
+            schema=RawFields,
+        )
 
-    def take_calls(self) -> list[Call]:
+    def take_calls(self) -> list[ModelCall]:
         """Calls since the last take, e.g. one invoice's."""
         calls, self.calls = self.calls, []
         return calls
 
-    @traceable(run_type="llm", process_inputs=lambda i: trace_inputs(i), metadata={"ls_provider": "anthropic"})
-    def ask[T: BaseModel](
-        self, source: Path, name: Literal["read", "locate", "plain"], system: str, content: list[dict[str, Any]], schema: type[T]
+    # `name="ask"` keeps the LangSmith run name from before the method went private.
+    @traceable(
+        name="ask",
+        run_type="llm",
+        process_inputs=lambda i: _trace_inputs(i),
+        metadata={"ls_provider": "anthropic"},
+    )
+    def _ask[T: BaseModel](
+        self,
+        source: Path,
+        name: _CallName,
+        system: str,
+        content: list[dict[str, Any]],
+        schema: type[T],
     ) -> T:
         """One call, answered in `schema`.
 
@@ -180,7 +207,7 @@ class ClaudeExtractor:
         usage = response.usage
         # Recorded before the checks below: a refused or cut-off call is still billed.
         self.calls.append(
-            Call(
+            ModelCall(
                 name=name,
                 model=self.model,
                 input_tokens=usage.input_tokens,
@@ -189,8 +216,9 @@ class ClaudeExtractor:
             )
         )
         if run := get_current_run_tree():
+            version = "plain" if name == "plain" else self.prompts.version
             run.set(
-                metadata={"ls_model_name": self.model, "prompt_version": "plain" if name == "plain" else self.prompts.version},
+                metadata={"ls_model_name": self.model, "prompt_version": version},
                 usage_metadata={
                     "input_tokens": usage.input_tokens,
                     "output_tokens": usage.output_tokens,
@@ -204,10 +232,28 @@ class ClaudeExtractor:
         return response.parsed_output
 
 
-def trace_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
+def _page_images(document: Document) -> list[dict[str, Any]]:
+    """Content blocks with each page's PNG, labelled by page number."""
+    blocks: list[dict[str, Any]] = []
+    for page in document.pages:
+        data = base64.standard_b64encode(page.image).decode()
+        blocks.append({"type": "text", "text": f"Image of page {page.number}:"})
+        blocks.append(
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": data},
+            }
+        )
+    return blocks
+
+
+def _trace_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     """The prompt without page images or PDF: base64 would bloat every trace."""
     content = [b for b in inputs["content"] if b["type"] == "text"]
     return {
         "document": str(inputs["source"]),
-        "messages": [{"role": "system", "content": inputs["system"]}, {"role": "user", "content": content}],
+        "messages": [
+            {"role": "system", "content": inputs["system"]},
+            {"role": "user", "content": content},
+        ],
     }

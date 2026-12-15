@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from invoice_agent.money import parse_amount, parse_currency
+from invoice_agent.domain.money import parse_amount, parse_currency
 
 
 @pytest.mark.parametrize(
@@ -34,7 +34,16 @@ def test_parse_amount_rejects(text: str) -> None:
 
 @pytest.mark.parametrize(
     ("text", "expected"),
-    [("USD", "USD"), ("usd", "USD"), (" $ ", "USD"), ("US$", "USD"), ("£", "GBP"), ("GBP", "GBP"), ("€", "EUR"), ("eur", "EUR")],
+    [
+        ("USD", "USD"),
+        ("usd", "USD"),
+        (" $ ", "USD"),
+        ("US$", "USD"),
+        ("£", "GBP"),
+        ("GBP", "GBP"),
+        ("€", "EUR"),
+        ("eur", "EUR"),
+    ],
 )
 def test_parse_currency(text: str, expected: str) -> None:
     assert parse_currency(text) == expected

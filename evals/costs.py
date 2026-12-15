@@ -77,7 +77,9 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def report(summaries: list[dict[str, Any]]) -> str:
-    lines = [f"{'run':<10}{'n':>4}{'field acc':>11}{'$/invoice':>12}{'in tok':>9}{'out tok':>9}{'p50 s':>8}{'p95 s':>8}"]
+    lines = [
+        f"{'run':<10}{'n':>4}{'field acc':>11}{'$/invoice':>12}{'in tok':>9}{'out tok':>9}{'p50 s':>8}{'p95 s':>8}"
+    ]
     for s in summaries:
         lines.append(
             f"{s['version']:<10}{s['n']:>4}{s['accuracy']:>11.1%}{s['cost']:>12.5f}"

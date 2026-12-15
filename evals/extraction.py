@@ -23,14 +23,18 @@ from typing import Any
 from langchain_core.tracers.langchain import wait_for_all_tracers
 from langsmith import tracing_context
 
-from invoice_agent.document import Box
-from invoice_agent.extract import ClaudeExtractor, RawFields
-from invoice_agent.locate import Location
-from invoice_agent.money import parse_amount, parse_currency
-from invoice_agent.pipeline import extract_invoice
-from invoice_agent.schema import canonical_po, normalize_vendor
+from invoice_agent.domain.invoice import (
+    INVOICE_FIELDS,
+    Box,
+    canonical_po,
+    normalize_vendor,
+)
+from invoice_agent.domain.money import parse_amount, parse_currency
+from invoice_agent.reading.llm import ClaudeFieldReader, RawFields
+from invoice_agent.reading.locate import Location
+from invoice_agent.reading.reader import InvoiceReader
 
-FIELDS = ("po_number", "invoice_number", "vendor_name", "currency", "total_amount")
+FIELDS = INVOICE_FIELDS  # evals.reviewer and evals.memory import it under this name
 
 NORMALIZE: dict[str, Callable[[str], Any]] = {
     "po_number": canonical_po,
@@ -78,7 +82,11 @@ def same_place(predicted: Box, label: Box) -> bool:
 
 
 def score(
-    record: dict[str, Any], raw: RawFields, locations: dict[str, Location | None], valid: bool | None, errors: list[str]
+    record: dict[str, Any],
+    raw: RawFields,
+    locations: dict[str, Location | None],
+    valid: bool | None,
+    errors: list[str],
 ) -> dict[str, Any]:
     """One invoice's row: per field, whether it was read right and boxed in the right place.
 
@@ -87,7 +95,11 @@ def score(
     read = raw.model_dump()
     fields = {}
     for field in FIELDS:
-        label = record["fields"].get(field) or {"value": None, "bbox": None, "page": None}
+        label = record["fields"].get(field) or {
+            "value": None,
+            "bbox": None,
+            "page": None,
+        }
         expected = label["value"] if label.get("text") else None
         got = locations.get(field)
         fields[field] = {
@@ -95,7 +107,10 @@ def score(
             "predicted": read[field],
             "correct": matches(field=field, predicted=read[field], expected=expected),
             "located": bool(
-                label["bbox"] and got and got.page == label["page"] and same_place(predicted=got.bbox, label=tuple(label["bbox"]))
+                label["bbox"]
+                and got
+                and got.page == label["page"]
+                and same_place(predicted=got.bbox, label=tuple(label["bbox"]))
             ),
             "method": got.method if got else None,
             "matches": got.matches if got else None,
@@ -136,17 +151,31 @@ def report(rows: list[dict[str, Any]]) -> str:
     by_kind = {k: [r for r in rows if r["kind"] == k] for k in sorted({r["kind"] for r in rows})}
     lines = group_table(rows, by_kind)
     if all(r["valid"] is not None for r in rows):
-        lines.append(f"{'valid invoice':<16}" + "".join(f"{sum(r['valid'] for r in g) / len(g):>14.1%}{'':>14}" for g in by_kind.values()))
+        lines.append(
+            f"{'valid invoice':<16}"
+            + "".join(f"{sum(r['valid'] for r in g) / len(g):>14.1%}{'':>14}" for g in by_kind.values())
+        )
     lines.append(f"n = {len(rows)} (" + ", ".join(f"{k}: {len(g)}" for k, g in by_kind.items()) + ")")
     if any(r.get("severity") for r in rows):
         present = {r.get("severity") or "none" for r in rows}
         order = [s for s in (*SEVERITIES, "none") if s in present] + sorted(present - {*SEVERITIES, "none"})
         by_severity = {s: [r for r in rows if (r.get("severity") or "none") == s] for s in order}
-        lines += ["", *group_table(rows, by_severity), "n = " + ", ".join(f"{s}: {len(g)}" for s, g in by_severity.items())]
+        lines += [
+            "",
+            *group_table(rows, by_severity),
+            "n = " + ", ".join(f"{s}: {len(g)}" for s, g in by_severity.items()),
+        ]
     if any(r.get("held_out") for r in rows):
-        split = {"seen": [r for r in rows if not r.get("held_out")], "held out": [r for r in rows if r.get("held_out")]}
+        split = {
+            "seen": [r for r in rows if not r.get("held_out")],
+            "held out": [r for r in rows if r.get("held_out")],
+        }
         split = {k: g for k, g in split.items() if g}
-        lines += ["", *group_table(rows, split), "n = " + ", ".join(f"{k}: {len(g)}" for k, g in split.items())]
+        lines += [
+            "",
+            *group_table(rows, split),
+            "n = " + ", ".join(f"{k}: {len(g)}" for k, g in split.items()),
+        ]
     return "\n".join(lines)
 
 
@@ -155,15 +184,23 @@ def main() -> None:
     parser.add_argument("--data", type=Path, default=Path("data/synthetic"))
     parser.add_argument("--split", choices=["train", "dev", "test"], default="dev")
     parser.add_argument("--limit", type=int)
-    parser.add_argument("--prompt-version", help="default: INVOICE_AGENT_PROMPTS, else the released version")
-    parser.add_argument("--plain", action="store_true", help="one plain call per invoice instead of the pipeline")
+    parser.add_argument(
+        "--prompt-version",
+        help="default: INVOICE_AGENT_PROMPTS, else the released version",
+    )
+    parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="one plain call per invoice instead of the pipeline",
+    )
     parser.add_argument("--out", type=Path, default=Path("data/runs"))
     args = parser.parse_args()
 
     records = [json.loads(line) for line in (args.data / "labels.jsonl").open(encoding="utf-8")]
     records = [r for r in records if r["split"] == args.split][: args.limit]
-    extractor = ClaudeExtractor(prompt_version=args.prompt_version)
-    version = "plain" if args.plain else extractor.prompts.version
+    field_reader = ClaudeFieldReader(prompt_version=args.prompt_version)
+    reader = InvoiceReader(field_reader)
+    version = "plain" if args.plain else field_reader.prompts.version
     metadata = {"eval": "extraction", "split": args.split, "prompt_version": version}
     rows = []
     for record in records:
@@ -171,21 +208,27 @@ def main() -> None:
         start = time.perf_counter()
         with tracing_context(metadata={**metadata, "doc_id": record["doc_id"]}):
             if args.plain:
-                row = score(record=record, raw=extractor.read_plain(path), locations={}, valid=None, errors=[])
-            else:
-                result = extract_invoice(path=path, extractor=extractor)
                 row = score(
                     record=record,
-                    raw=result.raw,
-                    locations=result.locations,
+                    raw=field_reader.read_plain(path),
+                    locations={},
+                    valid=None,
+                    errors=[],
+                )
+            else:
+                result = reader.extract(path)
+                row = score(
+                    record=record,
+                    raw=result.extraction.raw,
+                    locations=result.extraction.locations,
                     valid=result.invoice is not None,
                     errors=result.errors,
                 )
         row |= {
             "prompt_version": version,
-            "model": extractor.model,
+            "model": field_reader.model,
             "seconds": time.perf_counter() - start,  # whole invoice: PDF load and OCR included
-            "calls": [c.model_dump() for c in extractor.take_calls()],
+            "calls": [c.model_dump() for c in field_reader.take_calls()],
         }
         rows.append(row)
         print(f"{record['doc_id']}: {sum(f['correct'] for f in row['fields'].values())}/{len(FIELDS)}")
@@ -193,7 +236,10 @@ def main() -> None:
 
     args.out.mkdir(parents=True, exist_ok=True)
     out = args.out / f"extraction_{args.split}_{version}_{datetime.now():%Y%m%d_%H%M%S}.jsonl"
-    out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    out.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+        encoding="utf-8",
+    )
     print(report(rows))
     print(f"-> {out}")
 

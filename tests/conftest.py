@@ -6,7 +6,8 @@ from pathlib import Path
 import pymupdf
 import pytest
 
-from invoice_agent.document import Box, Document, Page, Source, Word
+from invoice_agent.domain.invoice import Box
+from invoice_agent.reading.document import Document, Page, TextSource, Word
 
 needs_tesseract = pytest.mark.skipif(shutil.which("tesseract") is None, reason="tesseract not installed")
 
@@ -65,6 +66,13 @@ def word(text: str, bbox: Box, line: tuple[int, int], confidence: float = 1.0) -
     return Word(text=text, bbox=bbox, confidence=confidence, line=line)
 
 
-def one_page(words: list[Word], source: Source = Source.TEXT_LAYER) -> Document:
-    page = Page(number=1, width=595, height=842, source=source, words=words, image=b"\x89PNG fake")
+def one_page(words: list[Word], source: TextSource = TextSource.TEXT_LAYER) -> Document:
+    page = Page(
+        number=1,
+        width=595,
+        height=842,
+        source=source,
+        words=words,
+        image=b"\x89PNG fake",
+    )
     return Document(path=Path("test.pdf"), pages=[page])
