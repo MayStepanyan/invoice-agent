@@ -14,14 +14,13 @@ dependencies = [
     "langsmith>=0.16.12",
     "pillow>=13.0.0",
     "pydantic>=2.14.4",
-    "pymilvus[milvus-lite]>=3.0.5",
     "pymupdf>=2.2",
     "pytesseract>=0.3.13",
     "rapidfuzz>=3.14.7",
 ]
 
 [project.scripts]
-invoice-agent = "invoice_agent:main"
+invoice-agent = "invoice_agent.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13.0"]
@@ -32,6 +31,7 @@ demo = [
     "gradio>=6.33.0",
 ]
 dev = [
+    "pymilvus[milvus-lite]>=3.0.5",  # evals.vendors benchmark only
     "langgraph-cli[inmem]>=0.5.1",
     "pytest>=9.2.0",
 ]
@@ -49,3 +49,9 @@ addopts = "-q"
 
 [tool.ruff]
 line-length = 120
+
+[tool.ruff.lint]
+extend-select = ["D101", "D102", "D103"]  # every public class and function says what it is for
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]

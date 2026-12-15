@@ -27,11 +27,15 @@ _REREAD_PAD = 4.0  # points around the box, so OCR sees whole glyphs
 
 
 class TextSource(StrEnum):
+    """Where a page's words came from."""
+
     TEXT_LAYER = "text_layer"
     OCR = "ocr"
 
 
 class Word(BaseModel):
+    """One word with its box on the page."""
+
     model_config = ConfigDict(frozen=True)
 
     text: str
@@ -60,6 +64,8 @@ class Page(BaseModel):
 
 
 class Document(BaseModel):
+    """A PDF as pages of words."""
+
     path: Path
     pages: list[Page]
 

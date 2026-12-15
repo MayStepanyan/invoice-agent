@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from invoice_agent.purchasing import PurchaseOrder, PurchasingDB, Tolerance, Vendor
+from invoice_agent.purchasing.database import PurchasingDB
+from invoice_agent.purchasing.models import PurchaseOrder, Tolerance, Vendor
 
 
 @pytest.fixture

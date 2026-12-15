@@ -6,13 +6,14 @@
 
 A field is correct when the extracted text normalizes to the labelled value; it is located when its
 box is in the labelled place on the right page (see `same_place`). Per-invoice results go to --out, with
-the prompt version, tokens and wall time of every call (see `evals.costs`, `evals.compare`).
+the prompt version, tokens and wall time of every call (see `evals.runs`).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -23,6 +24,7 @@ from typing import Any
 from langchain_core.tracers.langchain import wait_for_all_tracers
 from langsmith import tracing_context
 
+from evals.runs import invoice_cost
 from invoice_agent.domain.invoice import (
     INVOICE_FIELDS,
     Box,
@@ -53,7 +55,9 @@ def matches(field: str, predicted: str | None, expected: Any) -> bool:
         got = NORMALIZE[field](predicted)
     except ValueError:
         return False
-    if field == "vendor_name":
+    if field == "po_number":
+        expected = canonical_po(expected)  # labels keep look-alike letters as printed: "PO-785Z55"
+    elif field == "vendor_name":
         expected = normalize_vendor(expected)
     elif field == "total_amount":
         expected = Decimal(expected)
@@ -71,6 +75,7 @@ def iou(a: Box, b: Box) -> float:
 
 
 def box_area(box: Box) -> float:
+    """Area of a box, 0 if degenerate."""
     return (box[2] - box[0]) * (box[3] - box[1])
 
 
@@ -180,10 +185,12 @@ def report(rows: list[dict[str, Any]]) -> str:
 
 
 def main() -> None:
+    """Extract a split with Claude and write a run file."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", type=Path, default=Path("data/synthetic"))
     parser.add_argument("--split", choices=["train", "dev", "test"], default="dev")
-    parser.add_argument("--limit", type=int)
+    parser.add_argument("--limit", type=int, help="a random sample of this many invoices (seed 0), not the first N")
+    parser.add_argument("--budget", type=float, help="stop before an invoice would take spend past this many dollars")
     parser.add_argument(
         "--prompt-version",
         help="default: INVOICE_AGENT_PROMPTS, else the released version",
@@ -197,13 +204,20 @@ def main() -> None:
     args = parser.parse_args()
 
     records = [json.loads(line) for line in (args.data / "labels.jsonl").open(encoding="utf-8")]
-    records = [r for r in records if r["split"] == args.split][: args.limit]
+    records = [r for r in records if r["split"] == args.split]
+    if args.limit and args.limit < len(records):
+        records = random.Random(0).sample(records, args.limit)
     field_reader = ClaudeFieldReader(prompt_version=args.prompt_version)
     reader = InvoiceReader(field_reader)
     version = "plain" if args.plain else field_reader.prompts.version
     metadata = {"eval": "extraction", "split": args.split, "prompt_version": version}
     rows = []
+    spent = 0.0
     for record in records:
+        most = max((invoice_cost(r) for r in rows), default=0.002)  # guess the next invoice at the dearest so far
+        if args.budget is not None and spent + most > args.budget:
+            print(f"budget: stopping after {len(rows)} invoices, ${spent:.4f} spent")
+            break
         path = args.data / record["file"]
         start = time.perf_counter()
         with tracing_context(metadata={**metadata, "doc_id": record["doc_id"]}):
@@ -231,6 +245,7 @@ def main() -> None:
             "calls": [c.model_dump() for c in field_reader.take_calls()],
         }
         rows.append(row)
+        spent += invoice_cost(row) if row["calls"] else 0.0
         print(f"{record['doc_id']}: {sum(f['correct'] for f in row['fields'].values())}/{len(FIELDS)}")
     wait_for_all_tracers()  # traces export in the background; exiting first drops the last ones
 

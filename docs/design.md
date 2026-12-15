@@ -51,14 +51,23 @@ Extracted fields are validated with a Pydantic model before any matching happens
 
 Open purchase orders sit in a SQLite database with vendor, amount, currency and an unpaid flag; each invoice is matched against them. A duplicate check on vendor plus invoice number runs first.
 
-&#91;embedded content: invoice matching flow · 1 decision, 2 fallbacks\]
+```mermaid
+flowchart LR
+    po{PO number matches an open PO?}
+    po -- yes --> compare[compare currency and amount]
+    po -- no --> reocr[re-OCR the PO region, fuzzy match]
+    reocr -- one PO, vendor and amount agree --> compare
+    reocr -- nothing --> candidates[SQL search: vendor's open POs within tolerance]
+    candidates --> review[reviewer picks]
+```
 
+- **PO typos**: a printed number up to two edits from an open PO (letters that look like digits read as digits) counts only if that PO is the one whose currency and amount also agree.
 - **Tolerance**: an amount passes if it is within both 1% and 5.00, whichever is stricter. The limits live in the purchasing database's `config` table, so the agent and the eval labels use the same values. A currency mismatch is a hard fail, never "out of tolerance".
 - **Unreadable or wrong PO number**: on scans, re-OCR the cropped region with changed settings (upscaled crop, single-line mode `--psm 7`, a character whitelist for PO numbers), then fuzzy match. Digital PDFs skip re-OCR.
 - **Corroboration**: a fuzzy match counts only if vendor and amount also agree, so a typo cannot land on a neighbouring PO.
 - **Nothing found**: a filtered SQL query finds the vendor's open POs within the amount tolerance; the top candidates go to the reviewer.
 - **One invoice per PO**: a matched PO is locked, so two invoices arriving together cannot both be approved.
-- **Milvus** handles fuzzy vendor-name matching ("ACME Inc." vs "Acme Incorporated"), benchmarked against a rapidfuzz baseline. The README says plainly that it is there partly to learn it.
+- **Vendor names** ("ACME Inc." vs "Acme Incorporated") match with rapidfuzz. Milvus over character trigrams was benchmarked against it and lost: fewer right, some wrong, 100× slower (`evals.vendors`). It stays in the benchmark only.
 
 ## Human in the loop
 
@@ -125,7 +134,7 @@ The eval set is what makes this project stand out, so it is built early, not at 
 | Review screen | LangGraph Studio or Agent Inbox |
 | Validation | Pydantic |
 | POs, vendors, duplicate check | SQLite |
-| Fuzzy vendor names | Milvus, with a rapidfuzz baseline |
+| Fuzzy vendor names | rapidfuzz (Milvus benchmarked, not used) |
 | Text and OCR | PyMuPDF for digital PDFs, Tesseract for scans |
 | Data generation | formfill (HTML layouts in Chrome, Faker), pinned as the `synthetic` dependency group |
 | Serving | FastAPI |

@@ -3,34 +3,26 @@
 A hint is the label printed next to a field's right value on this vendor's invoices, e.g.
 po_number after "PO #", not after "Our order no.". Each correction is an observation under the
 hint for the label it points to; a hint reaches the read prompt only after PROMOTE_AFTER
-consistent corrections, and drops out again when corrections pointing elsewhere or a person's
-veto lower it. Hints only go into the prompt: validation and matching still run on every read.
+consistent corrections, and drops out again when corrections pointing elsewhere outweigh it. Hints only go into the prompt: validation and matching still run on every read.
 """
 
 from __future__ import annotations
 
 import re
-import sqlite3
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Literal
 
 from langgraph.store.base import BaseStore
-from langgraph.store.sqlite import SqliteStore
 from pydantic import BaseModel
 
 from invoice_agent.reading.document import Box, Document, Page, Word
 from invoice_agent.reading.locate import FIELD_LABELS, search_field
 
 PROMOTE_AFTER = 3  # consistent corrections before a hint is served
-MIN_CONFIDENCE = 0.75  # below this a promoted hint is demoted: 3 for vs 1 against still passes
+MIN_CONFIDENCE = 0.75  # share of a field's evidence a hint needs to be served: 3 for vs 1 against passes
 MAX_LABEL_WORDS = 4
 LABEL_GAP = 1.5  # word heights; a wider gap ends the label phrase, as between table columns
-DEFAULT_STORE = "data/agent/memory.sqlite"
-
-HintStatus = Literal["candidate", "promoted", "demoted", "disabled"]
 
 
 class Observation(BaseModel):
@@ -51,13 +43,16 @@ class Hint(BaseModel):
     anchor: str  # the label as printed, e.g. "PO #"
     observations: list[Observation] = []
     confirmations: list[str] = []  # doc_ids approved without a correction while this hint was served
-    confidence: float = 0.0
-    status: HintStatus = "candidate"
-    promoted_at: str | None = None
-    disabled: str | None = None  # why a person turned it off
+    confidence: float = 0.0  # its support over all evidence for this field
+
+    @property
+    def served(self) -> bool:
+        """Enough corrections, and not outweighed by corrections pointing elsewhere."""
+        return len(self.observations) >= PROMOTE_AFTER and self.confidence >= MIN_CONFIDENCE
 
     @property
     def key(self) -> str:
+        """Store key: one hint per field and label."""
         return f"{self.field}:{label_key(self.anchor)}"
 
     @property
@@ -67,6 +62,7 @@ class Hint(BaseModel):
         return labels.most_common(1)[0][0] if labels else None
 
     def render(self) -> str:
+        """The hint as one line of the read prompt."""
         line = f'- {self.field}: the value printed next to "{self.anchor}"'
         if avoid := self.avoid:
             line += f', not the one next to "{avoid}"'
@@ -79,15 +75,6 @@ class VendorMemory:
     def __init__(self, store: BaseStore) -> None:
         self.store = store
 
-    @classmethod
-    def open(cls, path: str | Path = DEFAULT_STORE) -> VendorMemory:
-        """A store that outlives the process; `langgraph dev` brings its own instead."""
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        store = SqliteStore(conn)
-        store.setup()
-        return cls(store)
-
     # Reading
 
     def hints(self, vendor_id: str) -> list[Hint]:
@@ -96,16 +83,17 @@ class VendorMemory:
         return [Hint.model_validate(item.value) for item in items]
 
     def served_hints(self, vendor_id: str) -> list[Hint]:
-        """Promoted hints, the best-supported one per field."""
+        """Hints to put in the read prompt: the best-supported served one per field."""
         best: dict[str, Hint] = {}
         for hint in self.hints(vendor_id):
             current = best.get(hint.field)
-            if hint.status == "promoted" and (current is None or len(hint.observations) > len(current.observations)):
+            if hint.served and (current is None or len(hint.observations) > len(current.observations)):
                 best[hint.field] = hint
         return sorted(best.values(), key=lambda h: h.field)
 
     @staticmethod
     def prompt_notes(hints: Sequence[Hint]) -> str | None:
+        """Hints as the prompt block, or None when there are none."""
         return "\n".join(h.render() for h in hints) or None
 
     # Writing
@@ -150,20 +138,9 @@ class VendorMemory:
         for field in set(fields):
             hints = [h for h in self.hints(vendor_id) if h.field == field]
             for hint in hints:
-                if hint.status == "promoted" and doc_id not in hint.confirmations:
+                if hint.served and doc_id not in hint.confirmations:
                     hint.confirmations.append(doc_id)
             self._save(vendor_id, hints)
-
-    def disable(self, vendor_id: str, field: str, anchor: str, reason: str) -> None:
-        """A person's veto: the hint stays for the record but is never served again."""
-        hints = [h for h in self.hints(vendor_id) if h.field == field]
-        for hint in hints:
-            if label_key(hint.anchor) == label_key(anchor):
-                hint.disabled = reason
-        self._save(vendor_id, hints)
-
-    def remove(self, vendor_id: str, field: str, anchor: str) -> None:
-        self.store.delete(_namespace(vendor_id), Hint(field=field, anchor=anchor).key)
 
     def _save(self, vendor_id: str, hints: Iterable[Hint]) -> None:
         """Rescore one field's hints together: each one's corrections count against the others."""
@@ -172,9 +149,6 @@ class VendorMemory:
             against = sum(len(h.observations) for h in hints if h is not hint)
             support = len(hint.observations) + len(hint.confirmations)
             hint.confidence = round(support / (support + against), 3) if support else 0.0
-            hint.status = _status(hint)
-            if hint.status == "promoted" and hint.promoted_at is None:
-                hint.promoted_at = _now()
             if hint.observations or hint.confirmations:
                 self.store.put(_namespace(vendor_id), hint.key, hint.model_dump())
             else:
@@ -187,14 +161,6 @@ def _namespace(vendor_id: str) -> tuple[str, ...]:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
-
-
-def _status(hint: Hint) -> HintStatus:
-    if hint.disabled:
-        return "disabled"
-    if len(hint.observations) >= PROMOTE_AFTER and hint.confidence >= MIN_CONFIDENCE:
-        return "promoted"
-    return "demoted" if hint.promoted_at else "candidate"
 
 
 # Labels on the page

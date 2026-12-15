@@ -9,24 +9,86 @@ abstain only costs a review.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import math
 import random
 import re
 import sqlite3
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
-from invoice_agent.purchasing import (
+from invoice_agent.purchasing.models import Vendor
+from invoice_agent.purchasing.vendors import (
     FuzzyVendorIndex,
-    MilvusVendorIndex,
-    Vendor,
+    VendorCandidate,
     VendorIndex,
     VendorMatcher,
+    name_key,
 )
 
 SPELLED = {"Ltd": "Limited", "Inc": "Incorporated", "LLC": "L.L.C.", "PLC": "P.L.C."}
 OCR = [("o", "0"), ("l", "1"), ("rn", "m"), ("e", "c"), ("S", "5"), ("I", "l")]
+DIM = 256  # trigram vector size
 INFIXES = ["Holdings", "International", "Services", "Partners", "Supplies"]
+
+
+class MilvusVendorIndex:
+    """Trigram vectors in Milvus Lite, searched by cosine similarity."""
+
+    COLLECTION = "vendors"
+
+    def __init__(self, vendors: Sequence[Vendor], path: str | Path) -> None:
+        from pymilvus import MilvusClient  # slow import, and only in the dev group
+
+        self._client = MilvusClient(str(path))
+        if self._client.has_collection(self.COLLECTION):
+            self._client.drop_collection(self.COLLECTION)
+        self._client.create_collection(self.COLLECTION, dimension=DIM, metric_type="COSINE")
+        self._client.insert(
+            self.COLLECTION,
+            [
+                {
+                    "id": i,
+                    "vector": _trigram_vector(v.name),
+                    "vendor_id": v.vendor_id,
+                    "name": v.name,
+                }
+                for i, v in enumerate(vendors)
+            ],
+        )
+
+    def search(self, name: str, k: int = 3) -> list[VendorCandidate]:
+        """Top `k` vendors by name similarity, best first."""
+        hits = self._client.search(
+            self.COLLECTION,
+            data=[_trigram_vector(name)],
+            limit=k,
+            output_fields=["vendor_id", "name"],
+        )[0]
+        return [
+            VendorCandidate(
+                vendor_id=h["entity"]["vendor_id"],
+                name=h["entity"]["name"],
+                score=float(h["distance"]),
+            )
+            for h in hits
+        ]
+
+
+def _trigram_vector(name: str) -> list[float]:
+    """Hashed character trigrams of the name key, unit length: cosine ~ shared trigrams.
+
+    No embedding model: names are not prose, and spelling closeness is what matters here.
+    """
+    key = f"  {name_key(name)}  "
+    vector = [0.0] * DIM
+    for i in range(len(key) - 2):
+        digest = hashlib.blake2b(key[i : i + 3].encode(), digest_size=4).digest()
+        vector[int.from_bytes(digest) % DIM] += 1.0
+    norm = math.sqrt(sum(v * v for v in vector)) or 1.0
+    return [v / norm for v in vector]
 
 
 def variants(name: str, rng: random.Random) -> dict[str, str]:
@@ -66,6 +128,7 @@ def unknown_names(names: list[str], rng: random.Random, n: int) -> list[tuple[st
 
 
 def evaluate(index: VendorIndex, queries: list[tuple[str, str, str | None]], **limits: float) -> dict[str, float]:
+    """Right, wrong and abstained matches of one index at given thresholds."""
     right = wrong = abstain = in_top3 = 0
     matcher = VendorMatcher(index, **limits)
     start = time.perf_counter()
@@ -92,6 +155,7 @@ def evaluate(index: VendorIndex, queries: list[tuple[str, str, str | None]], **l
 
 
 def main() -> None:
+    """Sweep thresholds per index; report the best with no wrong accept."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=Path("data/synthetic/purchasing.sqlite"))
     parser.add_argument("--seed", type=int, default=0)

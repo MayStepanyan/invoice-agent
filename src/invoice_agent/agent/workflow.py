@@ -25,6 +25,7 @@ from invoice_agent.agent.state import (
     ReviewRequest,
     VendorMatchInfo,
 )
+from invoice_agent.config import open_db
 from invoice_agent.domain.invoice import Invoice, canonical_po
 from invoice_agent.memory.vendor_memory import VendorMemory
 from invoice_agent.purchasing.database import PurchasingDB
@@ -44,9 +45,6 @@ from invoice_agent.reading.llm import (
 )
 from invoice_agent.reading.reader import Extraction, InvoiceReader
 
-FROZEN_DB = Path("data/synthetic/purchasing.sqlite")
-WORKING_DB = Path("data/agent/purchasing.sqlite")  # the agent writes here; the frozen copy stays as generated
-
 Update = dict[str, Any]
 
 
@@ -62,17 +60,17 @@ class InvoiceWorkflow:
         self._field_reader = field_reader
 
     @classmethod
-    def create(cls, db_path: str | Path = WORKING_DB, field_reader: FieldReader | None = None) -> InvoiceWorkflow:
-        path = Path(db_path)
-        db = PurchasingDB.working_copy(FROZEN_DB, path) if path == WORKING_DB else PurchasingDB(path)
-        return cls(db, field_reader)
+    def create(cls, db_path: str | Path | None = None, field_reader: FieldReader | None = None) -> InvoiceWorkflow:
+        """Workflow over the purchasing DB at `db_path`, else over the configured working DB."""
+        return cls(PurchasingDB(Path(db_path)) if db_path else open_db(), field_reader)
 
     @cached_property
     def reader(self) -> InvoiceReader:
-        # Lazy: building the graph for tests or Studio shouldn't need an API key.
+        """Built on first use: compiling the graph for tests or Studio needs no API key."""
         return InvoiceReader(self._field_reader or ClaudeFieldReader())
 
     def compile(self, checkpointer: Any = None, store: BaseStore | None = None) -> CompiledStateGraph:
+        """The LangGraph graph; pass a store to turn vendor memory on."""
         graph = StateGraph(InvoiceState)
         for name in (
             "extract",
@@ -142,6 +140,7 @@ class InvoiceWorkflow:
         }
 
     def identify_vendor(self, state: InvoiceState) -> Update:
+        """Exact vendor-table name, else a fuzzy match that is clearly ahead of the runner-up."""
         name = _invoice(state).vendor_name.value
         if vendor := self.db.vendor_by_name(name):
             return {
@@ -165,6 +164,7 @@ class InvoiceWorkflow:
         }
 
     def check_duplicate(self, state: InvoiceState) -> Update:
+        """Same vendor and invoice number seen on another document -> review."""
         assert state.vendor_id
         earlier = self.db.register_invoice(state.vendor_id, _invoice(state).invoice_number.value, state.doc_id)
         if earlier:
@@ -227,6 +227,7 @@ class InvoiceWorkflow:
         return Command(goto="validate", update=self._apply_correction(state, answer, runtime.store))
 
     def approve(self, state: InvoiceState, runtime: Runtime) -> Update:
+        """Record the approval; hints served and not corrected count as confirmed."""
         decided_by = state.decided_by or "agent"
         unchanged_hints = set(state.hints) - set(state.verified)
         if runtime.store and unchanged_hints and state.vendor_id == state.hint_vendor_id:
@@ -236,6 +237,7 @@ class InvoiceWorkflow:
         return {"decision": Decision.APPROVED, "decided_by": decided_by}
 
     def reject(self, state: InvoiceState) -> Update:
+        """Record the rejection and free any PO this invoice claimed."""
         self.db.release_claims(state.doc_id)
         self.db.record_decision(
             state.doc_id,
@@ -311,6 +313,7 @@ class InvoiceWorkflow:
 
 
 def new_invoice(doc_id: str, path: str | Path) -> InvoiceState:
+    """Initial state for one PDF; `doc_id` is also the thread id."""
     return InvoiceState(doc_id=doc_id, path=str(path))
 
 
@@ -348,6 +351,7 @@ def _state_types() -> list[type]:
 
 
 def memory_checkpointer() -> InMemorySaver:
+    """In-memory checkpointer that can serialize `InvoiceState`."""
     return InMemorySaver(serde=checkpoint_serializer())
 
 

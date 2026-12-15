@@ -64,6 +64,9 @@ def test_invalid_fields(override: dict[str, Any]) -> None:
         ("PO551203", "PO-551203"),
         ("551203", "PO-551203"),
         ("PO #551203", "PO-551203"),
+        ("PO 55l2O3", "PO-551203"),  # OCR letters for digits
+        ("P.O. 5070BB", "PO-507088"),
+        ("SEE ATTACHED", None),
         ("n/a", None),
         ("", None),
     ],

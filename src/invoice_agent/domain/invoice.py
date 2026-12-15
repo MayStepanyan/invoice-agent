@@ -51,6 +51,7 @@ class Invoice(BaseModel):
     @field_validator("invoice_number")
     @classmethod
     def invoice_number_not_empty(cls, field: LocatedField[str]) -> LocatedField[str]:
+        """An invoice number of only whitespace is a misread."""
         if not field.value.strip():
             raise ValueError("empty")
         return field.model_copy(update={"value": field.value.strip()})
@@ -58,6 +59,7 @@ class Invoice(BaseModel):
     @field_validator("currency")
     @classmethod
     def currency_is_supported(cls, field: LocatedField[str]) -> LocatedField[str]:
+        """Only ISO codes in `ISO_CURRENCIES`."""
         if field.value not in ISO_CURRENCIES:
             raise ValueError(f"{field.value!r} is not one of {sorted(ISO_CURRENCIES)}")
         return field
@@ -65,6 +67,7 @@ class Invoice(BaseModel):
     @field_validator("total_amount")
     @classmethod
     def total_is_positive(cls, field: LocatedField[Decimal]) -> LocatedField[Decimal]:
+        """Credit notes are out of scope."""
         if field.value <= 0:
             raise ValueError("must be greater than zero")
         return field
@@ -75,9 +78,18 @@ class Invoice(BaseModel):
         return normalize_vendor(self.vendor_name.value)
 
 
+_DIGIT_LOOKALIKES = str.maketrans("OQDILBSGZ", "001118562")
+
+
 def canonical_po(text: str) -> str | None:
-    """`"PO 123456"`, `"PO123456"`, `"123456"` -> `"PO-123456"`; no digits -> None."""
-    digits = re.sub(r"\D", "", text)
+    """`"PO 123456"`, `"PO12345B"` -> `"PO-123456"`, `"PO-123458"`; no digits -> None.
+
+    Letters after the prefix are read as the digits they look like: OCR and typists swap them.
+    """
+    if not re.search(r"\d", text):
+        return None
+    number = re.sub(r"^\W*P\W*O\W*", "", text.upper()).translate(_DIGIT_LOOKALIKES)
+    digits = re.sub(r"\D", "", number)
     return f"PO-{digits}" if digits else None
 
 

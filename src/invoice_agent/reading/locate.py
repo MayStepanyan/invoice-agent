@@ -13,6 +13,7 @@ from decimal import Decimal
 from enum import StrEnum
 
 from pydantic import BaseModel
+from rapidfuzz.distance import Levenshtein
 
 from invoice_agent.domain.invoice import Box
 from invoice_agent.domain.money import (
@@ -52,11 +53,15 @@ type _Matcher = Callable[[str], bool]  # does this printed text say the value?
 
 
 class LocateMethod(StrEnum):
+    """How a field's box was found."""
+
     CITED = "cited"  # the locate call named the words
     SEARCHED = "searched"  # it named none; code found the text
 
 
 class Location(BaseModel):
+    """Where a read value is printed, and how sure code is of it."""
+
     page: int
     bbox: Box
     word_confidence: float  # lowest OCR confidence among the words; 1.0 for a text layer
@@ -190,18 +195,7 @@ def _close_to(text: str) -> _Matcher:
     """Accepts printed text within a few OCR misreads of `text`: "INVO29526?" for "INV0295264"."""
     target = _alnum_key(text)
     allowed = max(1, int(len(target) * _OCR_EDITS_PER_CHAR))
-    return lambda printed: _edit_distance(_alnum_key(printed), target) <= allowed
-
-
-def _edit_distance(a: str, b: str) -> int:
-    """Levenshtein distance."""
-    previous = list(range(len(b) + 1))
-    for i, ca in enumerate(a, start=1):
-        current = [i]
-        for j, cb in enumerate(b, start=1):
-            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
-        previous = current
-    return previous[-1]
+    return lambda printed: Levenshtein.distance(_alnum_key(printed), target) <= allowed
 
 
 # Search

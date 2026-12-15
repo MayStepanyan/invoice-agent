@@ -6,11 +6,8 @@ Both indexes rank the vendor table the same way, so `evals.vendors` can compare 
 
 from __future__ import annotations
 
-import hashlib
-import math
 import re
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Protocol
 
 from pydantic import BaseModel
@@ -33,10 +30,11 @@ MIN_SCORE = 0.90  # below this the best candidate is not trusted
 # "Acme Ltd" vs "Acme Group Ltd" must be clearly apart, else a person picks.
 MIN_MARGIN = 0.04
 MAX_NAME_WORDS = 6  # longest vendor name, in words, that `find_in_text` tries
-DIM = 256  # trigram vector size for Milvus
 
 
 class VendorCandidate(BaseModel):
+    """A vendor-table entry and how close its name is to the query."""
+
     vendor_id: str
     name: str
     score: float  # 0..1
@@ -50,7 +48,10 @@ class VendorMatch(BaseModel):
 
 
 class VendorIndex(Protocol):
-    def search(self, name: str, k: int = 3) -> list[VendorCandidate]: ...
+    """Name search over the vendor table."""
+
+    def search(self, name: str, k: int = 3) -> list[VendorCandidate]:
+        """Top `k` vendors by name similarity, best first."""
 
 
 def name_key(name: str) -> str:
@@ -75,6 +76,7 @@ class VendorMatcher:
         self.min_margin = min_margin
 
     def match(self, name: str) -> VendorMatch:
+        """The vendor if the best candidate is close and clearly ahead, else candidates only."""
         candidates = self.index.search(name)
         if not candidates:
             return VendorMatch(vendor=None, candidates=[])
@@ -116,6 +118,7 @@ class FuzzyVendorIndex:
         self._keys = [name_key(v.name) for v in self._vendors]
 
     def search(self, name: str, k: int = 3) -> list[VendorCandidate]:
+        """Top `k` vendors by name similarity, best first."""
         hits = process.extract(name_key(name), self._keys, scorer=fuzz.ratio, limit=k)
         return [
             VendorCandidate(
@@ -125,59 +128,3 @@ class FuzzyVendorIndex:
             )
             for _, score, i in hits
         ]
-
-
-class MilvusVendorIndex:
-    """Trigram vectors in Milvus Lite, searched by cosine similarity."""
-
-    COLLECTION = "vendors"
-
-    def __init__(self, vendors: Sequence[Vendor], path: str | Path) -> None:
-        from pymilvus import MilvusClient  # slow import; only when chosen
-
-        self._client = MilvusClient(str(path))
-        if self._client.has_collection(self.COLLECTION):
-            self._client.drop_collection(self.COLLECTION)
-        self._client.create_collection(self.COLLECTION, dimension=DIM, metric_type="COSINE")
-        self._client.insert(
-            self.COLLECTION,
-            [
-                {
-                    "id": i,
-                    "vector": _trigram_vector(v.name),
-                    "vendor_id": v.vendor_id,
-                    "name": v.name,
-                }
-                for i, v in enumerate(vendors)
-            ],
-        )
-
-    def search(self, name: str, k: int = 3) -> list[VendorCandidate]:
-        hits = self._client.search(
-            self.COLLECTION,
-            data=[_trigram_vector(name)],
-            limit=k,
-            output_fields=["vendor_id", "name"],
-        )[0]
-        return [
-            VendorCandidate(
-                vendor_id=h["entity"]["vendor_id"],
-                name=h["entity"]["name"],
-                score=float(h["distance"]),
-            )
-            for h in hits
-        ]
-
-
-def _trigram_vector(name: str) -> list[float]:
-    """Hashed character trigrams of the name key, unit length: cosine ~ shared trigrams.
-
-    No embedding model: names are not prose, and spelling closeness is what matters here.
-    """
-    key = f"  {name_key(name)}  "
-    vector = [0.0] * DIM
-    for i in range(len(key) - 2):
-        digest = hashlib.blake2b(key[i : i + 3].encode(), digest_size=4).digest()
-        vector[int.from_bytes(digest) % DIM] += 1.0
-    norm = math.sqrt(sum(v * v for v in vector)) or 1.0
-    return [v / norm for v in vector]

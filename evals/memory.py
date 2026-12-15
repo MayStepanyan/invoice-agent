@@ -76,6 +76,7 @@ class ScriptedReader:
         self.sources: dict[str, dict[str, str]] = {}  # path -> field -> label it was read from
 
     def read(self, document: Document, hints: str | None = None) -> RawFields:
+        """Label values, with the trap's value unless a hint points away from it."""
         record = self.records[str(document.path)]
         sources = {f: f for f in FIELDS if f in record["fields"]}
         if (mistake := trap(record)) and not self.follows(document, record, mistake[0], hints):
@@ -84,6 +85,7 @@ class ScriptedReader:
         return RawFields(**dict.fromkeys(FIELDS) | {f: record["fields"][s]["text"] for f, s in sources.items()})
 
     def follows(self, document: Document, record: dict[str, Any], field: str, hints: str | None) -> bool:
+        """Whether `hints` name the label printed next to the right value."""
         label = record["fields"][field]
         anchor = label_next_to(document.pages[label["page"] - 1], label["bbox"])
         hinted = {f: label_key(a) for f, a in HINT_LINE.findall(hints or "")}
@@ -106,6 +108,7 @@ class ScriptedReader:
 
 
 def inside(box: Box, outer: Box, pad: float = 1.0) -> bool:
+    """Whether the centre of `box` is inside `outer`."""
     cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
     return outer[0] - pad <= cx <= outer[2] + pad and outer[1] - pad <= cy <= outer[3] + pad
 
@@ -118,11 +121,13 @@ class Recording:
         self.reads: dict[str, tuple[RawFields, str | None]] = {}
 
     def read(self, document: Document, hints: str | None = None) -> RawFields:
+        """Pass through, keeping the first read per document."""
         raw = self.inner.read(document, hints=hints)
         self.reads[str(document.path)] = (raw, hints)
         return raw
 
     def locate(self, document: Document, fields: RawFields, numbered: NumberedWords) -> Citations:
+        """Pass through."""
         return self.inner.locate(document, fields, numbered)
 
 
@@ -179,7 +184,7 @@ def run(
         for vendor_id in sorted({r["vendor_id"] for r in records}):
             for hint in VendorMemory(store).hints(vendor_id):
                 print(
-                    f"  {vendor_id} {hint.key:<32} {hint.status:<9} confidence {hint.confidence:.2f}, "
+                    f"  {vendor_id} {hint.key:<32} {'served' if hint.served else 'not served':<10} confidence {hint.confidence:.2f}, "
                     f"{len(hint.observations)} corrections, {len(hint.confirmations)} confirmations"
                 )
     return rows
@@ -194,6 +199,7 @@ def score(
     out: Any,
     scored: bool,
 ) -> dict[str, Any]:
+    """One run-file row: first read, decisions and corrections for one invoice."""
     expected = record["expected"]
     final = "review" if out.interrupts else out.value.decision
     approved = final == "approved"
@@ -216,6 +222,8 @@ def score(
 
 
 def report(by_mode: dict[str, list[dict[str, Any]]]) -> str:
+    """Memory off vs on, side by side."""
+
     def stats(rows: list[dict[str, Any]]) -> list[str]:
         n = len(rows) or 1
         fields = len(FIELDS) * len(rows) or 1
@@ -249,6 +257,7 @@ def report(by_mode: dict[str, list[dict[str, Any]]]) -> str:
 
 
 def main() -> None:
+    """Run every invoice with memory off, then on, in the same order."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", type=Path, default=Path("data/synthetic"))
     parser.add_argument("--split", choices=["train", "dev", "test", "all"], default="all")

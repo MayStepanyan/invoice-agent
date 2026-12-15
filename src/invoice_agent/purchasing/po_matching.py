@@ -9,6 +9,7 @@ from decimal import Decimal
 from enum import StrEnum
 
 from pydantic import BaseModel
+from rapidfuzz.distance import Levenshtein
 
 from invoice_agent.domain.invoice import INVOICE_FIELDS, Invoice
 from invoice_agent.purchasing.models import PurchaseOrder, Tolerance
@@ -16,6 +17,7 @@ from invoice_agent.purchasing.models import PurchaseOrder, Tolerance
 MIN_CONFIDENCE = 0.5  # field_confidence below this sends the invoice to review
 CANDIDATE_WINDOW = Decimal("0.10")  # candidates shown to the reviewer: within 10% of the total
 MAX_CANDIDATES = 3
+MAX_TYPOS = 2  # edits between printed and real PO number; the amount must still agree
 
 
 class ReviewReason(StrEnum):
@@ -72,14 +74,16 @@ class POMatcher:
         return None
 
     def near_number(self, invoice: Invoice, open_pos: list[PurchaseOrder]) -> PurchaseOrder | None:
-        """The one open PO a digit away from the printed number that also agrees on currency and amount.
+        """The one open PO within two typos of the printed number that also agrees on currency and amount.
 
         Corroboration keeps a typo from landing on a neighbouring PO; two such POs mean a person picks.
         """
         assert invoice.po_number is not None
         printed = invoice.po_number.value
         hits = [
-            po for po in open_pos if one_digit_apart(po.po_number, printed) and self.check_amount(invoice, po) is None
+            po
+            for po in open_pos
+            if 0 < Levenshtein.distance(po.po_number, printed) <= MAX_TYPOS and self.check_amount(invoice, po) is None
         ]
         return hits[0] if len(hits) == 1 else None
 
@@ -107,14 +111,3 @@ def low_confidence_fields(invoice: Invoice) -> list[str]:
     """Fields read with confidence below MIN_CONFIDENCE, in INVOICE_FIELDS order."""
     fields = {name: getattr(invoice, name) for name in INVOICE_FIELDS}
     return [name for name, field in fields.items() if field is not None and field.confidence < MIN_CONFIDENCE]
-
-
-def one_digit_apart(a: str, b: str) -> bool:
-    """Same length and one digit replaced, or two neighbouring digits swapped: the usual typos."""
-    if len(a) != len(b) or a == b:
-        return False
-    diff = [i for i in range(len(a)) if a[i] != b[i]]
-    if len(diff) == 1:
-        return True
-    i, j = diff if len(diff) == 2 else (0, 0)
-    return j == i + 1 and a[i] == b[j] and a[j] == b[i]

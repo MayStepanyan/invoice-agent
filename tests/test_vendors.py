@@ -1,13 +1,7 @@
 import pytest
 
-from invoice_agent.purchasing import (
-    FuzzyVendorIndex,
-    Vendor,
-    VendorCandidate,
-    VendorMatch,
-    VendorMatcher,
-    name_key,
-)
+from invoice_agent.purchasing.models import Vendor
+from invoice_agent.purchasing.vendors import FuzzyVendorIndex, VendorCandidate, VendorMatch, VendorMatcher, name_key
 
 
 def vendors(*names: str) -> list[Vendor]:

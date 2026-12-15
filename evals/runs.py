@@ -1,20 +1,63 @@
-"""Cost and latency per invoice from extraction run files, next to field accuracy.
+"""Compare extraction run files: accuracy, cost and latency per run, and a release gate.
 
-    uv run python -m evals.costs data/runs/extraction_dev_v2_*.jsonl data/runs/extraction_dev_plain_*.jsonl
+    uv run python -m evals.runs data/runs/<released>.jsonl data/runs/<candidate>.jsonl
 
-Cost is the API list price of each call's tokens. Latency is the invoice's wall time, PDF load and OCR
-included, so the pipeline and the plain call are timed the same way.
+The first run is the baseline. Exits 1 when a later run gets a field less often correct or located, or
+builds fewer valid invoices, on the same invoices: the release rule in `invoice_agent.reading.prompts`.
+Cost is the list price of each call's tokens; latency is the invoice's wall time, PDF load and OCR included.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
+import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from evals.compare import load_run
-from evals.extraction import FIELDS
+from invoice_agent.domain.invoice import INVOICE_FIELDS as FIELDS
+
+
+def load_run(path: Path) -> list[dict[str, Any]]:
+    """Rows of one extraction run file."""
+    return [json.loads(line) for line in path.open(encoding="utf-8")]
+
+
+METRICS = ("correct", "located")
+
+
+def shares(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """Keys like "total_amount correct", plus "valid invoice" when the run builds invoices."""
+    out = {
+        f"{field} {metric}": sum(r["fields"][field][metric] for r in rows) / len(rows)
+        for field in FIELDS
+        for metric in METRICS
+    }
+    if all(r["valid"] is not None for r in rows):
+        out["valid invoice"] = sum(r["valid"] for r in rows) / len(rows)
+    return out
+
+
+def regressions(base: list[dict[str, Any]], candidate: list[dict[str, Any]]) -> list[str]:
+    """What got worse, as lines to print; empty means the candidate may ship.
+
+    Raises:
+        ValueError: The runs cover different invoices, so their shares are not comparable.
+    """
+    if sorted(r["doc_id"] for r in base) != sorted(r["doc_id"] for r in candidate):
+        raise ValueError("runs cover different invoices")
+    before, after = shares(base), shares(candidate)
+    found = [
+        f"{key}: {before[key]:.1%} -> {after.get(key, 0.0):.1%}" for key in before if after.get(key, 0.0) < before[key]
+    ]
+    by_id = {r["doc_id"]: r for r in base}
+    for row in candidate:
+        for field in FIELDS:
+            for metric in METRICS:
+                if by_id[row["doc_id"]]["fields"][field][metric] and not row["fields"][field][metric]:
+                    found.append(f"  {row['doc_id']} {field} no longer {metric}: {row['fields'][field]['predicted']!r}")
+    return found
 
 
 class Price(NamedTuple):
@@ -44,6 +87,7 @@ def call_cost(model: str, input_tokens: int, output_tokens: int) -> float:
 
 
 def invoice_cost(row: dict[str, Any]) -> float:
+    """Dollars spent on one invoice's model calls."""
     return sum(call_cost(c["model"], c["input_tokens"], c["output_tokens"]) for c in row["calls"])
 
 
@@ -77,6 +121,7 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def report(summaries: list[dict[str, Any]]) -> str:
+    """One line per run: accuracy, cost, tokens, latency."""
     lines = [
         f"{'run':<10}{'n':>4}{'field acc':>11}{'$/invoice':>12}{'in tok':>9}{'out tok':>9}{'p50 s':>8}{'p95 s':>8}"
     ]
@@ -89,10 +134,20 @@ def report(summaries: list[dict[str, Any]]) -> str:
 
 
 def main() -> None:
+    """Print one line per run; exit 1 if any run regresses against the first."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("runs", type=Path, nargs="+")
+    parser.add_argument("runs", type=Path, nargs="+", help="baseline first")
     args = parser.parse_args()
-    print(report([summarize(load_run(path)) for path in args.runs]))
+    runs = [load_run(path) for path in args.runs]
+    print(report([summarize(rows) for rows in runs]))
+    failed = False
+    for path, rows in zip(args.runs[1:], runs[1:], strict=True):
+        if sorted(r["doc_id"] for r in rows) != sorted(r["doc_id"] for r in runs[0]):
+            print(f"{path.name}: other invoices than the baseline, so no regression check")
+        elif found := regressions(runs[0], rows):
+            print(f"REGRESSION in {path.name}:\n" + "\n".join(found))
+            failed = True
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

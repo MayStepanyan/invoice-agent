@@ -21,6 +21,7 @@ from PIL import Image
 
 from evals.extraction import matches, report
 from evals.matching import from_labels
+from invoice_agent import config
 from invoice_agent.agent import (
     InvoiceState,
     InvoiceWorkflow,
@@ -29,7 +30,6 @@ from invoice_agent.agent import (
     new_invoice,
 )
 from invoice_agent.agent.state import POMatchMethod
-from invoice_agent.agent.workflow import WORKING_DB
 from invoice_agent.domain.invoice import INVOICE_FIELDS, Invoice
 from invoice_agent.purchasing.po_matching import MIN_CONFIDENCE
 from invoice_agent.reading.llm import ClaudeFieldReader
@@ -87,6 +87,7 @@ def render_pages(path: Path, boxes: list[tuple[int, Box, str]]) -> Annotated:
 
 
 def invoice_boxes(invoice: Invoice | None) -> list[tuple[int, Box, str]]:
+    """Each read field's box, page and label, for drawing on the page image."""
     if invoice is None:
         return []
     boxes = []
@@ -111,6 +112,7 @@ class ExtractTab:
     )
 
     def build(self) -> None:
+        """Lay out the tab."""
         with gr.Row():
             choice = gr.Dropdown(choices=list(RECORDS), label="Synthetic invoice", scale=3)
             upload = gr.File(label="…or upload a PDF", file_types=[".pdf"], type="filepath", scale=2)
@@ -122,6 +124,7 @@ class ExtractTab:
         run.click(fn=self.run, inputs=[choice, upload], outputs=[image, table, status])
 
     def run(self, choice: str | None, upload: str | None) -> tuple[Annotated, Any, str]:
+        """Read the chosen or uploaded PDF and show fields, boxes and errors."""
         record = None
         if upload:
             path = upload
@@ -191,6 +194,7 @@ class ReviewTab:
         self.graph = self.workflow.compile(checkpointer=memory_checkpointer())
 
     def build(self) -> None:
+        """Lay out the tab."""
         with gr.Row():
             choice = gr.Dropdown(choices=list(RECORDS), label="Synthetic invoice", scale=3)
             source = gr.Radio(SOURCES, value=SOURCES[0], label="Fields", scale=2)
@@ -221,6 +225,7 @@ class ReviewTab:
         reset.click(fn=self.reset, outputs=outcome)
 
     def run(self, choice: str | None, source: str) -> tuple[Any, ...]:
+        """Start the graph on one invoice; show the decision or the review request."""
         if not choice:
             raise gr.Error("Pick an invoice.")
         record = RECORDS[choice]
@@ -241,6 +246,7 @@ class ReviewTab:
         value: str,
         reviewer: str,
     ) -> tuple[Any, ...]:
+        """Resume the paused graph with the reviewer's answer."""
         if not config or not record:
             raise gr.Error("Run an invoice first.")
         reply = {
@@ -256,7 +262,8 @@ class ReviewTab:
         )
 
     def reset(self) -> str:
-        WORKING_DB.unlink(missing_ok=True)
+        """Throw away the working DB and every thread: start from the frozen set again."""
+        config.DB.unlink(missing_ok=True)
         self._open()
         return "Working database reset to the frozen copy."
 
@@ -328,6 +335,7 @@ class RunsTab:
     """Accuracy of past extraction eval runs."""
 
     def build(self, app: gr.Blocks) -> None:
+        """Lay out the tab."""
         files = self._files()
         choice = gr.Dropdown(choices=files, label="Run", value=next(iter(files), None))
         summary = gr.Markdown()
@@ -344,6 +352,7 @@ class RunsTab:
 
     @staticmethod
     def show(name: str | None) -> tuple[str, list[list[Any]]]:
+        """One run file as its summary and rows."""
         if not name:
             return "", []
         rows = [json.loads(line) for line in (RUNS / name).open(encoding="utf-8")]
@@ -361,6 +370,7 @@ class RunsTab:
 
 
 def build() -> gr.Blocks:
+    """The whole app."""
     with gr.Blocks(title="Invoice agent demo") as app:
         gr.Markdown("# Invoice agent\nRead the invoice, match it to a PO, ask a person only when something is off.")
         with gr.Tab("Extract"):

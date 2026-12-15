@@ -15,6 +15,8 @@ from invoice_agent.reading.reader import Extraction
 
 
 class Decision(StrEnum):
+    """What happened to the invoice in the end."""
+
     APPROVED = "approved"
     REJECTED = "rejected"
 
@@ -24,10 +26,12 @@ class POMatchMethod(StrEnum):
 
     PRINTED = "printed"
     REREAD = "reread"  # second OCR pass over the PO's box on a scan
-    NEAR_NUMBER = "fuzzy"  # one digit off, corroborated by currency and amount
+    NEAR_NUMBER = "fuzzy"  # up to two typos off, corroborated by currency and amount
 
 
 class VendorMatchInfo(BaseModel):
+    """How the vendor was identified, for the reviewer and the trace."""
+
     method: Literal["exact", "fuzzy"]
     name: str | None = None  # the vendor-table name a fuzzy match landed on
     score: float | None = None
@@ -69,6 +73,8 @@ class InvoiceState(BaseModel):
 
 
 class ReviewAction(StrEnum):
+    """What a reviewer can do with an invoice in review."""
+
     APPROVE = "approve"
     REJECT = "reject"
     CORRECT = "correct"

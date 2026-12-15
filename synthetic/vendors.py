@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import random
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, replace
 
 from faker import Faker
 
@@ -15,10 +16,22 @@ PO_STYLES = ["PO-{d6}", "PO{d6}", "PO {d6}", "{d6}"]
 ORDER_REF_PATTERNS = ["SO-{d5}", "{d7}", "OC{d6}", "{d6}"]
 NAME_INFIXES = ["Group", "Holdings", "International", "Services", "Trading", "Industries"]
 LEGAL_SUFFIXES = {"Ltd", "PLC", "LLC", "Inc"}
+NAME_VARIANT_SHARE = 0.3  # vendors whose printed name differs from their vendor-table row
+# How a vendor may print its own name: (kind, pattern, replacement); upper case is the fallback.
+NAME_VARIANTS = [
+    ("ampersand", r"\band\b", "&"),
+    ("dotted suffix", r"\s*\bLLC$", ", L.L.C."),
+    ("dotted suffix", r"\bPLC$", "P.L.C."),
+    ("spelled suffix", r"\bLtd$", "Limited"),
+    ("spelled suffix", r"\bInc$", "Incorporated"),
+    ("spaced hyphen", r"-", " - "),
+]
 
 
 @dataclass(frozen=True)
 class Vendor:
+    """A vendor of the vendor table, and how it prints its invoices."""
+
     vendor_id: str
     name: str
     address: str
@@ -28,8 +41,17 @@ class Vendor:
     invoice_pattern: str  # empty for distractors, which never invoice
     po_style: str
     order_ref_pattern: str
+    printed_name: str = ""  # how the vendor prints its name, when that differs from `name`
+    name_variant: str = ""  # which variant `printed_name` is
+    lookalike_of: str = ""  # for a near-duplicate distractor: the vendor it imitates
+
+    @property
+    def name_on_invoice(self) -> str:
+        """The name as printed on its invoices."""
+        return self.printed_name or self.name
 
     def as_dict(self) -> dict[str, str]:
+        """Row for the vendors table."""
         return asdict(self)
 
 
@@ -58,7 +80,17 @@ def make_vendors(n: int, seed: int) -> list[Vendor]:
                 order_ref_pattern=rng.choice(ORDER_REF_PATTERNS),
             )
         )
-    return vendors
+    # Own rng, so adding variants does not change the vendors themselves.
+    variant_rng = random.Random(seed + 2)
+    return [with_name_variant(v, variant_rng) if variant_rng.random() < NAME_VARIANT_SHARE else v for v in vendors]
+
+
+def with_name_variant(vendor: Vendor, rng: random.Random) -> Vendor:
+    """The vendor printing its name another way: "&" for "and", "L.L.C.", "Limited", upper case."""
+    options = [(kind, re.sub(pattern, repl, vendor.name)) for kind, pattern, repl in NAME_VARIANTS]
+    options = [(kind, name) for kind, name in options if name != vendor.name]
+    kind, printed = rng.choice(options) if options and rng.random() < 0.75 else ("upper case", vendor.name.upper())
+    return replace(vendor, printed_name=printed, name_variant=kind)
 
 
 def make_distractors(vendors: list[Vendor], n_random: int, seed: int) -> list[Vendor]:
@@ -67,11 +99,13 @@ def make_distractors(vendors: list[Vendor], n_random: int, seed: int) -> list[Ve
     Near-duplicates ("Acme Ltd" vs "Acme Group Ltd") are what make fuzzy vendor matching hard.
     """
     rng = random.Random(seed + 1)
-    # (name, currency, address) for every candidate, look-alikes first.
-    candidates: list[tuple[str, str, str]] = []
+    # (name, currency, address, imitated vendor_id) for every candidate, look-alikes first.
+    candidates: list[tuple[str, str, str, str]] = []
     for vendor in vendors:
         fake = seeded_faker(currency=vendor.currency, rng=rng)
-        candidates.append((near_duplicate(name=vendor.name, rng=rng), vendor.currency, two_lines(fake.address())))
+        candidates.append(
+            (near_duplicate(name=vendor.name, rng=rng), vendor.currency, two_lines(fake.address()), vendor.vendor_id)
+        )
 
     names = {v.name for v in vendors}
     tax_ids = {v.tax_id for v in vendors}
@@ -79,8 +113,9 @@ def make_distractors(vendors: list[Vendor], n_random: int, seed: int) -> list[Ve
     target = len(vendors) + n_random
     while len(distractors) < target:
         if candidates:
-            name, currency, address = candidates.pop(0)
+            name, currency, address, lookalike_of = candidates.pop(0)
         else:
+            lookalike_of = ""
             currency = rng.choice(CURRENCIES)
             fake = seeded_faker(currency=currency, rng=rng)
             name, address = fake.company(), two_lines(fake.address())
@@ -101,6 +136,7 @@ def make_distractors(vendors: list[Vendor], n_random: int, seed: int) -> list[Ve
                 invoice_pattern="",
                 po_style="",
                 order_ref_pattern="",
+                lookalike_of=lookalike_of,
             )
         )
     return distractors

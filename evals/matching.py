@@ -53,6 +53,7 @@ def from_labels(record: dict[str, Any], data: Path) -> InvoiceState:
 
 
 def score(record: dict[str, Any], output: Any) -> dict[str, Any]:
+    """One run-file row: the agent's decision against the label."""
     expected = record["expected"]
     if output.interrupts:
         decision, reason, po = "review", output.interrupts[0].value["reason"], None
@@ -79,6 +80,7 @@ def score(record: dict[str, Any], output: Any) -> dict[str, Any]:
 
 
 def report(rows: list[dict[str, Any]]) -> str:
+    """Every row that disagrees with its label."""
     lines = [summary(rows)]
     for label, key in [
         ("held out (test-only cases)", "held_out"),
@@ -99,6 +101,7 @@ def report(rows: list[dict[str, Any]]) -> str:
 
 
 def summary(rows: list[dict[str, Any]]) -> str:
+    """Headline numbers, then breakdowns by split, held-out and scan severity."""
     n = len(rows)
     escalated = sum(r["decision"] == "review" for r in rows)
     should_review = [r for r in rows if r["expected"] == "review"]
@@ -125,6 +128,7 @@ def summary(rows: list[dict[str, Any]]) -> str:
 
 
 def main() -> None:
+    """Run the graph over a split and write a run file."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", type=Path, default=Path("data/synthetic"))
     parser.add_argument("--split", choices=["train", "dev", "test", "all"], default="dev")

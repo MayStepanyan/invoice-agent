@@ -92,9 +92,11 @@ def locate_prompt(fields: RawFields, numbered: NumberedWords, prompts: PromptSet
 class FieldReader(Protocol):
     """The two model calls; tests swap in a fake."""
 
-    def read(self, document: Document, hints: str | None = None) -> RawFields: ...
+    def read(self, document: Document, hints: str | None = None) -> RawFields:
+        """The five fields as printed."""
 
-    def locate(self, document: Document, fields: RawFields, numbered: NumberedWords) -> Citations: ...
+    def locate(self, document: Document, fields: RawFields, numbered: NumberedWords) -> Citations:
+        """Which numbered words each read value came from."""
 
 
 class RefusedError(RuntimeError):
@@ -129,6 +131,7 @@ class ClaudeFieldReader:
         self.calls: list[ModelCall] = []
 
     def read(self, document: Document, hints: str | None = None) -> RawFields:
+        """The five fields as printed."""
         prompt = read_prompt(document, hints, self.prompts)
         return self._ask(
             source=document.path,
@@ -139,6 +142,7 @@ class ClaudeFieldReader:
         )
 
     def locate(self, document: Document, fields: RawFields, numbered: NumberedWords) -> Citations:
+        """Which numbered words each read value came from."""
         prompt = locate_prompt(fields, numbered, self.prompts)
         return self._ask(
             source=document.path,

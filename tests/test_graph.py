@@ -254,7 +254,7 @@ def test_no_po_printed_offers_candidates(agent: Agent) -> None:
 
 def test_scanned_po_is_reread(agent: Agent, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("invoice_agent.agent.workflow.reread_region", lambda *a, **k: "PO 551203")
-    state = read_state("d1", po_number="PO 55l2O3")
+    state = read_state("d1", po_number="PO 5##2#3")  # three digits lost: too far for the typo match
     state.scanned_pages = [1]
     out = agent.invoke("d1", state)
     assert (out.value.po_number, out.value.po_match) == ("PO-551203", "reread")

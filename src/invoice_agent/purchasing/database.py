@@ -80,16 +80,19 @@ class PurchasingDB:
     # Buyer's data: read only
 
     def tolerance(self) -> Tolerance:
+        """The buyer's amount tolerance."""
         with self._connect() as db:
             config = dict(db.execute("SELECT key, value FROM config").fetchall())
         return Tolerance(pct=Decimal(config["tolerance_pct"]), abs=Decimal(config["tolerance_abs"]))
 
     def vendors(self) -> list[Vendor]:
+        """Every vendor in the vendor table."""
         with self._connect() as db:
             rows = db.execute(f"SELECT {_VENDOR_COLUMNS} FROM vendors ORDER BY vendor_id").fetchall()
         return [Vendor(**dict(row)) for row in rows]
 
     def vendor(self, vendor_id: str) -> Vendor | None:
+        """Vendor by id, or None."""
         with self._connect() as db:
             row = db.execute(
                 f"SELECT {_VENDOR_COLUMNS} FROM vendors WHERE vendor_id = ?",
@@ -108,6 +111,7 @@ class PurchasingDB:
         )
 
     def purchase_order(self, po_number: str) -> PurchaseOrder | None:
+        """PO by its canonical number, whatever its status, or None."""
         with self._connect() as db:
             row = db.execute(
                 f"SELECT {_PO_COLUMNS} FROM purchase_orders WHERE po_number = ?",
@@ -163,6 +167,7 @@ class PurchasingDB:
             return db.execute("SELECT doc_id FROM po_claims WHERE po_number = ?", (po_number,)).fetchone()["doc_id"]
 
     def release_claims(self, doc_id: str) -> None:
+        """Free every PO this document holds."""
         with self._connect() as db:
             db.execute("DELETE FROM po_claims WHERE doc_id = ?", (doc_id,))
 
@@ -182,6 +187,7 @@ class PurchasingDB:
             )
 
     def log_correction(self, doc_id: str, field: str, old: str | None, new: str, reviewer: str) -> None:
+        """Append a reviewer's field correction to the audit log."""
         with self._connect() as db:
             db.execute(
                 "INSERT INTO corrections (doc_id, field, old_value, new_value, reviewer) VALUES (?, ?, ?, ?, ?)",

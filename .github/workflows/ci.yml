@@ -1,0 +1,20 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
+      - run: uv sync --locked
+      - run: uvx ruff check .
+      - run: uvx ruff format --check .
+      # No API key and no generated data here: model calls are faked, data-backed tests skip.
+      - run: uv run pytest
+        env:
+          LANGGRAPH_STRICT_MSGPACK: "true"

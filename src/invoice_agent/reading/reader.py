@@ -41,11 +41,15 @@ class Extraction(BaseModel):
 
 
 class BuildResult(BaseModel):
+    """An `Invoice`, or why one could not be built."""
+
     invoice: Invoice | None
     errors: list[str]  # why the invoice could not be built; empty when `invoice` is set
 
 
 class ExtractionResult(BaseModel):
+    """Everything one PDF read produced, for the demo and evals."""
+
     document: Document
     extraction: Extraction
     invoice: Invoice | None

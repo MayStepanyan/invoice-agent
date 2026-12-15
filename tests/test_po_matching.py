@@ -3,14 +3,8 @@ from decimal import Decimal
 import pytest
 
 from invoice_agent.domain.invoice import Invoice, LocatedField
-from invoice_agent.purchasing import (
-    POMatcher,
-    PurchaseOrder,
-    ReviewReason,
-    Tolerance,
-    low_confidence_fields,
-    one_digit_apart,
-)
+from invoice_agent.purchasing.models import PurchaseOrder, Tolerance
+from invoice_agent.purchasing.po_matching import POMatcher, ReviewReason, low_confidence_fields
 
 MATCHER = POMatcher(Tolerance(pct=Decimal("0.01"), abs=Decimal("5.00")))
 
@@ -99,26 +93,26 @@ def test_check_po(printed: str | None, found: PurchaseOrder | None, expected: Re
     assert MATCHER.check_po(invoice(printed), "V1", found) == expected
 
 
-@pytest.mark.parametrize(
-    ("a", "b", "expected"),
-    [
-        ("PO-551203", "PO-551208", True),  # one digit replaced
-        ("PO-551203", "PO-550213", False),  # two digits swapped, not neighbours
-        ("PO-551203", "PO-551230", True),  # neighbours swapped
-        ("PO-551203", "PO-551203", False),
-        ("PO-551203", "PO-5512030", False),
-        ("PO-551203", "PO-551298", False),  # two digits replaced
-    ],
-)
-def test_one_digit_apart(a: str, b: str, expected: bool) -> None:
-    assert one_digit_apart(a, b) is expected
-
-
 def test_near_number_needs_amount_to_agree() -> None:
-    open_pos = [po("PO-551203", "1440.00"), po("PO-551299", "1440.00")]
+    open_pos = [po("PO-551203", "1440.00"), po("PO-559999", "1440.00")]
     assert MATCHER.near_number(invoice("PO-551208"), open_pos) == open_pos[0]
     assert MATCHER.near_number(invoice("PO-551208", total="900.00"), open_pos) is None
     assert MATCHER.near_number(invoice("PO-551208", currency="USD"), open_pos) is None
+
+
+@pytest.mark.parametrize(
+    ("printed", "found"),
+    [
+        ("PO-551230", True),  # neighbours swapped
+        ("PO-551298", True),  # two digits replaced
+        ("PO-55123", True),  # digit dropped
+        ("PO-5512034", True),  # digit added
+        ("PO-559298", False),  # three off
+    ],
+)
+def test_near_number_allows_two_typos(printed: str, found: bool) -> None:
+    open_pos = [po("PO-551203", "1440.00")]
+    assert (MATCHER.near_number(invoice(printed), open_pos) is not None) is found
 
 
 def test_two_near_numbers_are_ambiguous() -> None:

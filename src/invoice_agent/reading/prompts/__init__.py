@@ -1,7 +1,7 @@
 """Versioned prompts for the model calls: one `vN.toml` per version, never edited after release.
 
 Release rule: a new version replaces `RELEASED` only if its extraction eval on dev does not regress against
-the released version's run (`python -m evals.compare <released run> <new run>` exits 0). Rollback is setting
+the released version's run (`python -m evals.runs <released run> <new run>` exits 0). Rollback is setting
 `RELEASED` back to the previous version; `INVOICE_AGENT_PROMPTS=vN` overrides it for one process.
 """
 
