@@ -1,0 +1,6 @@
+{
+  "dependencies": ["."],
+  "graphs": {"invoice": "./src/invoice_agent/graph.py:graph"},
+  "env": ".env",
+  "python_version": "3.14"
+}

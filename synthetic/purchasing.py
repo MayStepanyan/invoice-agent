@@ -1,4 +1,4 @@
-"""The PO ledger: purchase orders planted against the invoices, with the decision each invoice should get."""
+"""The buyer's purchasing data: purchase orders planted against the invoices, with the decision each invoice should get."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 
 from synthetic.vendors import CURRENCIES, Vendor
 
-# The agent must use the same limits, so they are also written to the ledger's config table.
+# The agent must use the same limits, so they are also written to the database's config table.
 TOLERANCE_PCT = Decimal("0.01")
 TOLERANCE_ABS = Decimal("5.00")
 CENT = Decimal("0.01")
@@ -77,7 +77,7 @@ class Expected:
 
 
 @dataclass
-class Ledger:
+class Planted:
     purchase_orders: list[PurchaseOrder] = field(default_factory=list)
     expected: dict[str, Expected] = field(default_factory=dict)
 
@@ -93,7 +93,7 @@ def tolerance(total: Decimal) -> Decimal:
     return min((total * TOLERANCE_PCT).quantize(CENT, ROUND_DOWN), TOLERANCE_ABS)
 
 
-def plant(invoices: list[Invoice], seed: int) -> Ledger:
+def plant(invoices: list[Invoice], seed: int) -> Planted:
     """One PO per invoice according to its drawn case, plus decoy POs per vendor.
 
     Pass originals before their duplicates: a duplicate's expected PO comes from its original.
@@ -102,15 +102,15 @@ def plant(invoices: list[Invoice], seed: int) -> Ledger:
     for invoice in invoices:
         planter.plant_invoice(invoice)
     planter.add_decoys(invoices)
-    return planter.ledger
+    return planter.planted
 
 
 class Planter:
-    """Builds the ledger invoice by invoice, keeping PO numbers unique."""
+    """Builds the POs invoice by invoice, keeping PO numbers unique."""
 
     def __init__(self, invoices: list[Invoice], seed: int) -> None:
         self.rng = random.Random(seed)
-        self.ledger = Ledger()
+        self.planted = Planted()
         self.taken = {i.po_number for i in invoices if i.po_number}
         self.owner: dict[str, str] = {}  # PO number -> the invoice it was planted for
         # Every case once first, so even a small demo set covers each path; then by weight.
@@ -118,7 +118,7 @@ class Planter:
 
     def plant_invoice(self, invoice: Invoice) -> None:
         if invoice.duplicate_of:
-            original = self.ledger.expected[invoice.duplicate_of]
+            original = self.planted.expected[invoice.duplicate_of]
             self.expect(invoice=invoice, case="duplicate", po_number=original.po_number)
         elif invoice.po_number is None:
             po_number = self.new_po_number()
@@ -188,7 +188,7 @@ class Planter:
 
     def add_po(self, po_number: str, invoice: Invoice, amount: Decimal, currency: str, status: str = "open") -> None:
         """A PO for the invoice's vendor, issued 5 to 60 days before the invoice."""
-        self.ledger.purchase_orders.append(
+        self.planted.purchase_orders.append(
             PurchaseOrder(
                 po_number=po_number,
                 vendor_id=invoice.vendor.vendor_id,
@@ -200,7 +200,7 @@ class Planter:
         )
 
     def expect(self, invoice: Invoice, case: str, po_number: str | None) -> None:
-        self.ledger.expected[invoice.doc_id] = Expected.of(case=case, po_number=po_number)
+        self.planted.expected[invoice.doc_id] = Expected.of(case=case, po_number=po_number)
 
     def new_po_number(self) -> str:
         while (po_number := f"PO-{self.rng.randrange(10**6):06d}") in self.taken:
@@ -220,8 +220,8 @@ class Planter:
                 return typo
 
 
-def write_sqlite(path: Path, vendors: list[Vendor], ledger: Ledger) -> None:
-    """The ledger as the agent will query it: config, vendors and purchase_orders tables."""
+def write_sqlite(path: Path, vendors: list[Vendor], planted: Planted) -> None:
+    """The purchasing database as the agent will query it: config, vendors and purchase_orders tables."""
     path.unlink(missing_ok=True)
     with sqlite3.connect(path) as db:
         db.executescript(
@@ -253,6 +253,6 @@ def write_sqlite(path: Path, vendors: list[Vendor], ledger: Ledger) -> None:
             "INSERT INTO purchase_orders VALUES (?, ?, ?, ?, ?, ?)",
             [
                 (p.po_number, p.vendor_id, int(p.amount / CENT), p.currency, p.status, p.issued_on.isoformat())
-                for p in ledger.purchase_orders
+                for p in planted.purchase_orders
             ],
         )

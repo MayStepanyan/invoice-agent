@@ -1,7 +1,7 @@
 [project]
 name = "invoice-agent"
 version = "0.1.0"
-description = "Add your description here"
+description = "Accounts payable agent: extracts vendor invoices and matches them against purchase orders, asking a human only when something does not match."
 readme = "README.md"
 authors = [
     { name = "mayis", email = "mayisstepanyan97@gmail.com" }
@@ -9,10 +9,15 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "anthropic>=2.20.0",
+    "langgraph>=1.3.3",
+    "langgraph-checkpoint-sqlite>=3.2.0",
+    "langsmith>=0.16.12",
     "pillow>=13.0.0",
     "pydantic>=2.14.4",
+    "pymilvus[milvus-lite]>=3.0.5",
     "pymupdf>=2.2",
     "pytesseract>=0.3.13",
+    "rapidfuzz>=3.14.7",
 ]
 
 [project.scripts]
@@ -27,6 +32,7 @@ demo = [
     "gradio>=6.33.0",
 ]
 dev = [
+    "langgraph-cli[inmem]>=0.5.1",
     "pytest>=9.2.0",
 ]
 synthetic = [

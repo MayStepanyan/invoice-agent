@@ -47,25 +47,8 @@ def extract_invoice(path: str | Path, extractor: Extractor) -> Result:
     Never raises for a bad invoice: what went wrong is in `Result.errors`.
     """
     document = doc.load(path)
-    raw = extractor.read(document)
-    read = {name: text for name, text in raw.model_dump().items() if text is not None}
-    citations, locations = None, {}
-    if read:  # nothing read, nothing to locate
-        numbered = number_words(document)
-        citations = extractor.locate(document, raw, numbered)
-        locations = locate_fields(
-            read=read, citations=citations, numbered=numbered, document=document
-        )
-    fields, errors = parse_fields(read=read, locations=locations)
-
-    invoice = None
-    if not errors:
-        try:
-            invoice = Invoice.model_validate(fields)
-        except ValidationError as error:
-            errors = [
-                f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()
-            ]
+    raw, citations, locations = read_and_locate(document=document, extractor=extractor)
+    invoice, errors = build_invoice(raw=raw, locations=locations)
     return Result(
         document=document,
         raw=raw,
@@ -74,6 +57,46 @@ def extract_invoice(path: str | Path, extractor: Extractor) -> Result:
         invoice=invoice,
         errors=errors,
     )
+
+
+def read_and_locate(
+    document: doc.Document, extractor: Extractor, hints: str | None = None
+) -> tuple[RawFields, Citations | None, dict[str, Location | None]]:
+    """The two model calls: the fields as printed, then where each was printed."""
+    raw = extractor.read(document, hints=hints)
+    read = {name: text for name, text in raw.model_dump().items() if text is not None}
+    if not read:  # nothing read, nothing to locate
+        return raw, None, {}
+    numbered = number_words(document)
+    citations = extractor.locate(document, raw, numbered)
+    locations = locate_fields(
+        read=read, citations=citations, numbered=numbered, document=document
+    )
+    return raw, citations, locations
+
+
+def build_invoice(
+    raw: RawFields,
+    locations: dict[str, Location | None],
+    verified: frozenset[str] = frozenset(),
+) -> tuple[Invoice | None, list[str]]:
+    """Parse and validate the read text; no model call, so it reruns cheaply after a correction.
+
+    `verified` fields were typed by a reviewer: confidence 1.0 wherever they were printed.
+    """
+    read = {name: text for name, text in raw.model_dump().items() if text is not None}
+    fields, errors = parse_fields(read=read, locations=locations)
+    for name in verified & fields.keys():
+        if fields[name] is not None:
+            fields[name]["confidence"] = 1.0
+    if errors:
+        return None, errors
+    try:
+        return Invoice.model_validate(fields), []
+    except ValidationError as error:
+        return None, [
+            f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()
+        ]
 
 
 def locate_fields(

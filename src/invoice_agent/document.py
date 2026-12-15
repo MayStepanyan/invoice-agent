@@ -146,3 +146,23 @@ def ocr_words(image: Image.Image, scale: float) -> list[Word]:
             )
         )
     return words
+
+
+REREAD_DPI = 600
+REREAD_PAD = 4.0  # points around the box, so OCR sees whole glyphs
+PO_WHITELIST = "PO-#:0123456789 "
+
+
+def reread_region(path: str | Path, page_number: int, bbox: Box, whitelist: str = PO_WHITELIST) -> str:
+    """OCR one line again: upscaled crop, single-line mode, restricted characters.
+
+    For a scanned PO number that matched nothing; page-wide OCR misreads digits that this recovers.
+    """
+    x0, y0, x1, y1 = bbox
+    with pymupdf.open(path) as pdf:
+        page = pdf[page_number - 1]
+        clip = pymupdf.Rect(x0 - REREAD_PAD, y0 - REREAD_PAD, x1 + REREAD_PAD, y1 + REREAD_PAD) & page.rect
+        pixmap = page.get_pixmap(dpi=REREAD_DPI, clip=clip, colorspace=pymupdf.csGRAY)
+    image = flatten(Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples))
+    config = f"--psm 7 -c tessedit_char_whitelist={whitelist.replace(' ', '')}"
+    return pytesseract.image_to_string(image, config=config).strip()

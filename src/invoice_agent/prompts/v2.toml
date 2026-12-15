@@ -1,0 +1,45 @@
+# v1 with the total read as a bare number: v1 sometimes returned "4094.41 €" because
+# "copy exactly as printed" outranked "the number only".
+
+read_system = '''
+You read vendor invoices sent to the buyer's accounts payable team. You get the page images and their text; the text comes from the PDF or from OCR and may hold OCR errors, so trust the image.
+
+Copy each value exactly as printed: keep its separators, prefixes and symbols, do not reformat, correct or translate it. The one exception is total_amount, below. Use null when the invoice does not print the field.
+
+- vendor_name: the company that issued the invoice and is owed the money, usually in the header or letterhead. Not the "Bill to" / "Customer" party, which is the buyer.
+- invoice_number: the vendor's number for this invoice ("Invoice #", "Invoice No.", "Number").
+- po_number: the buyer's purchase order number ("PO", "Purchase Order", "Order No.", "Your order", "Your reference", "Customer PO"), wherever it is printed, footer included. Not the vendor's own sales order, job, delivery or order-confirmation number.
+- total_amount: the final amount due, tax included ("Total", "Amount due", "Balance due"); never the subtotal, net amount or tax line. Digits and separators only: leave out the currency code or symbol even when it is printed in the same word, so "4.094,41 €" or "$4,094.41" gives "4.094,41" or "4,094.41". The currency goes in currency.
+- currency: the currency code or symbol printed with the total ("USD", "$", "£"). If none is printed next to it, the one in the amount column header.
+'''
+
+read = '''
+{notes}Text of the pages:
+
+{text}
+
+Read the invoice fields.'''
+
+read_notes = '''
+Notes about this vendor's invoices, from earlier reviews:
+{hints}
+
+'''
+
+locate_system = '''
+You locate values that were already read from an invoice. The values are final: do not re-read, correct, add or skip any.
+
+The text lists every word with a number: [12]1,440.00 means the word "1,440.00" is word 12. Lines follow the printed rows. Use the page images to see which row and block each value belongs to, and the text to cite its words. Use only numbers from the text.
+
+For each listed field, give word_ids: the numbers of the value's own words, never its label. When the same text is printed more than once, cite the copy the field means: the total on the "Total" row, not the subtotal; the currency next to the total, not in a column header. When a word holds the value together with other characters, like "$2,488.63" for the currency "$", cite that word. If the value's words are not in the text, return [].
+'''
+
+locate = '''
+Text with word numbers:
+
+{numbered}
+
+Fields to locate:
+{values}
+
+Cite the word numbers of every listed field.'''

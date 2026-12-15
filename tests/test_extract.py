@@ -1,10 +1,13 @@
 import base64
+import hashlib
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from conftest import one_page, word
 
+from invoice_agent import prompts
 from invoice_agent.extract import (
     MODEL,
     Citation,
@@ -40,7 +43,8 @@ class FakeMessages:
 
 
 def fake_client(parsed: Any, stop_reason: str = "end_turn") -> Any:
-    response = SimpleNamespace(stop_reason=stop_reason, stop_details=None, parsed_output=parsed)
+    usage = SimpleNamespace(input_tokens=1000, output_tokens=50)
+    response = SimpleNamespace(stop_reason=stop_reason, stop_details=None, parsed_output=parsed, usage=usage)
     return SimpleNamespace(messages=FakeMessages(response))
 
 
@@ -90,3 +94,87 @@ def test_refusal_raises() -> None:
 def test_missing_output_raises() -> None:
     with pytest.raises(ValueError):
         ClaudeExtractor(fake_client(None, stop_reason="max_tokens")).read(DOC)
+
+
+def test_calls_are_recorded_and_taken() -> None:
+    extractor = ClaudeExtractor(fake_client(FIELDS))
+    extractor.read(DOC)
+    (call,) = extractor.take_calls()
+    assert call.model_dump(exclude={"seconds"}) == {"name": "read", "model": MODEL, "input_tokens": 1000, "output_tokens": 50}
+    assert call.seconds >= 0
+    assert extractor.take_calls() == []
+
+
+def test_refused_call_is_recorded() -> None:  # billed all the same
+    extractor = ClaudeExtractor(fake_client(None, stop_reason="refusal"))
+    with pytest.raises(RefusedError):
+        extractor.read(DOC)
+    assert [c.name for c in extractor.calls] == ["read"]
+
+
+def test_read_plain_sends_the_pdf_only(tmp_path: Path) -> None:
+    pdf = tmp_path / "invoice.pdf"
+    pdf.write_bytes(b"%PDF-1.7 fake")
+    client = fake_client(FIELDS)
+    extractor = ClaudeExtractor(client)
+    assert extractor.read_plain(pdf) == FIELDS
+    (call,) = client.messages.calls
+    document, text = call["messages"][0]["content"]
+    assert base64.standard_b64decode(document["source"]["data"]) == b"%PDF-1.7 fake"
+    assert text["type"] == "text"
+    assert [c.name for c in extractor.calls] == ["plain"]
+
+
+def test_default_prompts_are_the_released_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(prompts.ENV, raising=False)
+    assert prompts.load().version == prompts.RELEASED
+    assert ClaudeExtractor(fake_client(FIELDS)).prompts.version == prompts.RELEASED
+
+
+def test_env_and_argument_choose_the_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(prompts.ENV, "v1")
+    assert prompts.load().version == "v1"
+    assert ClaudeExtractor(fake_client(FIELDS), prompt_version="v2").prompts.version == "v2"
+
+
+@pytest.mark.parametrize("version", ["v999", "../v1", "latest"])
+def test_unknown_version_raises(version: str) -> None:
+    with pytest.raises(prompts.UnknownPromptVersionError):
+        prompts.load(version)
+
+
+def test_every_version_loads_and_the_release_exists() -> None:
+    assert prompts.versions()[:2] == ["v1", "v2"]
+    assert prompts.RELEASED in prompts.versions()
+    for version in prompts.versions():
+        prompts.load(version)
+
+
+def test_v1_is_the_text_before_versioning() -> None:
+    v1 = prompts.load("v1")
+    digest = {name: hashlib.sha256(getattr(v1, name).encode()).hexdigest() for name in ("read_system", "locate_system")}
+    assert digest == {
+        "read_system": "8235be1be53bb5eb2c6ca0c8f1d0ef6a18f77af43e0804829e9df097055e98e2",
+        "locate_system": "e1faca6857d6e8de2cfcb6c1dbb3aaed1221815a33c0cccc9939f996dfab4537",
+    }
+    hints = "PO is in the footer."
+    assert read_prompt(DOC, prompts=v1) == f"Text of the pages:\n\n{DOC.text}\n\nRead the invoice fields."
+    assert read_prompt(DOC, hints, prompts=v1) == (
+        f"Notes about this vendor's invoices, from earlier reviews:\n{hints}\n\nText of the pages:\n\n{DOC.text}\n\nRead the invoice fields."
+    )
+    numbered = number_words(DOC)
+    values = "- invoice_number: INV-1\n- vendor_name: Acme Ltd\n- currency: £\n- total_amount: 1,440.00"
+    assert locate_prompt(FIELDS, numbered, prompts=v1) == (
+        f"Text with word numbers:\n\n{numbered.text}\n\nFields to locate:\n{values}\n\nCite the word numbers of every listed field."
+    )
+
+
+def test_v2_only_changes_the_total_rule() -> None:
+    v1, v2 = prompts.load("v1"), prompts.load("v2")
+    assert v2.model_dump(exclude={"version", "read_system"}) == v1.model_dump(exclude={"version", "read_system"})
+    assert "leave out the currency code or symbol" in v2.read_system
+
+
+def test_braces_in_page_text_are_not_template_fields() -> None:
+    doc = one_page([word("{total}", (0, 0, 10, 10), (0, 0))])
+    assert "{total}" in read_prompt(doc, hints="{notes}")

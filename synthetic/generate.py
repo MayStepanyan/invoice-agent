@@ -1,4 +1,4 @@
-"""Generate the synthetic invoice set: scanned PDFs, field labels, expected decisions and the PO ledger.
+"""Generate the synthetic invoice set: scanned PDFs, field labels, expected decisions and the purchasing database.
 
     uv run --group synthetic python -m synthetic.generate                                   # demo: 5 vendors x 6 invoices
     uv run --group synthetic python -m synthetic.generate --vendors 50 --per-vendor 20     # eval-sized
@@ -10,7 +10,7 @@ Writes to --out (default data/synthetic):
     filled/         formfill output: digital PDFs, page images, ground truth (+ debug overlays)
     invoices/       {doc_id}.pdf, the agent's input: digital PDFs (text layer) and image-only scans
     labels.jsonl    per invoice: fields with value, printed text and box, expected decision, split
-    ledger.sqlite   vendors, purchase orders, tolerance config
+    purchasing.sqlite  vendors, purchase orders, tolerance config
 """
 
 from __future__ import annotations
@@ -28,8 +28,8 @@ from typing import Any
 
 from formfill import Chrome, DocumentTruth, FieldTruth, Filler, Pack, Template
 
-from synthetic import ledger, scans
-from synthetic.ledger import Invoice, canonical_po
+from synthetic import purchasing, scans
+from synthetic.purchasing import Invoice, canonical_po
 from synthetic.vendors import Vendor, make_distractors, make_vendors
 
 PACK = Path(__file__).parent / "pack"
@@ -123,7 +123,7 @@ def field_label(f: FieldTruth, bbox: scans.Box | None, vendor: Vendor) -> dict[s
 
 
 def write_invoice(doc: Doc, out: Path, filled: Path) -> tuple[Invoice, dict[str, Any]]:
-    """Write the agent's input PDF; return the invoice for the ledger and its labels record."""
+    """Write the agent's input PDF; return the invoice for the PO database and its labels record."""
     target = out / "invoices" / f"{doc.truth.doc_id}.pdf"
     if doc.scan is None:
         shutil.copyfile(filled / "pdfs" / target.name, target)
@@ -157,7 +157,7 @@ def write_invoice(doc: Doc, out: Path, filled: Path) -> tuple[Invoice, dict[str,
     return invoice, record
 
 
-def add_expected_and_sequence(records: list[dict[str, Any]], planted: ledger.Ledger) -> None:
+def add_expected_and_sequence(records: list[dict[str, Any]], planted: purchasing.Planted) -> None:
     """Each record's expected decision, and `seq`: its place among its vendor's invoices by date,
     so memory can learn from earlier invoices only."""
     by_vendor: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -202,9 +202,9 @@ def main() -> None:
     records = [record for _, record in written]
 
     # Originals before duplicates: a duplicate's expected PO comes from its original.
-    planted = ledger.plant(invoices=sorted(invoices, key=lambda i: i.duplicate_of is not None), seed=args.seed)
+    planted = purchasing.plant(invoices=sorted(invoices, key=lambda i: i.duplicate_of is not None), seed=args.seed)
     distractors = make_distractors(vendors=vendors, n_random=args.distractor_vendors, seed=args.seed)
-    ledger.write_sqlite(path=args.out / "ledger.sqlite", vendors=vendors + distractors, ledger=planted)
+    purchasing.write_sqlite(path=args.out / "purchasing.sqlite", vendors=vendors + distractors, planted=planted)
 
     add_expected_and_sequence(records=records, planted=planted)
     with (args.out / "labels.jsonl").open("w", encoding="utf-8") as out:

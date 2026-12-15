@@ -1,23 +1,30 @@
-"""Demo dashboard: run the extractor on an invoice and see each field's value, box and confidence.
+"""Demo dashboard: extract an invoice's fields, then match it against the POs and review it.
 
     uv run --group demo --env-file .env python -m demo.app
 
 The Extract tab calls the Claude API twice per invoice; results are cached for the session.
+Match & review runs the graph on the working database (data/agent/purchasing.sqlite); with
+"fields from labels" it makes no API calls.
 The Eval runs tab only reads files written by `evals.extraction`.
 """
 
 from __future__ import annotations
 
 import json
+import uuid
 from functools import cache
 from pathlib import Path
 from typing import Any
 
 import gradio as gr
 import pymupdf
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 from PIL import Image
 
 from evals.extraction import FIELDS, matches, report
+from evals.matching import from_labels
+from invoice_agent import graph as agent
 from invoice_agent.extract import ClaudeExtractor
 from invoice_agent.pipeline import Result, extract_invoice
 
@@ -135,6 +142,100 @@ def extract(choice: str | None, upload: str | None) -> tuple[Any, ...]:
     return annotated_pages(result), table, verdict(result)
 
 
+# Match & review
+
+GRAPH = agent.build(checkpointer=InMemorySaver())
+CONTEXT = agent.Context()
+
+
+def match(choice: str | None, source: str) -> tuple[Any, ...]:
+    if not choice:
+        raise gr.Error("Pick an invoice.")
+    record = RECORDS[choice]
+    state = from_labels(record, DATA) if source == SOURCES[0] else agent.start(record["doc_id"], DATA / record["file"])
+    # A fresh thread per run: rerunning the same invoice starts over instead of resuming.
+    config = {"configurable": {"thread_id": f"{record['doc_id']}-{uuid.uuid4().hex[:8]}"}}
+    output = GRAPH.invoke(state, config, context=CONTEXT, version="v2")
+    return show_outcome(output, config, record)
+
+
+def resume(config: dict | None, record: dict | None, action: str, field: str | None, value: str, reviewer: str):
+    if not config:
+        raise gr.Error("Run an invoice first.")
+    answer = {"action": action, "reviewer": reviewer or "demo", "field": field, "value": value or None}
+    output = GRAPH.invoke(Command(resume=answer), config, context=CONTEXT, version="v2")
+    return show_outcome(output, config, record)
+
+
+def show_outcome(output: Any, config: dict, record: dict) -> tuple[Any, ...]:
+    state = output.value
+    fields = state.get("invoice") or {}
+    expected = record["expected"]
+    label = f"\n\nLabel: **{expected['decision']}** {expected['reason'] or expected['po_number'] or ''}"
+    if output.interrupts:
+        request = output.interrupts[0].value
+        head = f"### ⏸ Waiting for review: `{request['reason']}`\n{request.get('detail') or ''}"
+        po = request.get("purchase_order")
+        if request.get("candidates"):
+            head += "\n\nCandidates: " + ", ".join(
+                f"`{c.get('po_number') or c.get('vendor_id')}` {c.get('amount') or c.get('name')}"
+                + (" (within tolerance)" if c.get("within_tolerance") else "")
+                for c in request["candidates"]
+            )
+        reviewing = True
+    else:
+        who = state.get("decided_by")
+        head = f"### {'✅ Approved' if state['decision'] == 'approved' else '🚫 Rejected'} by {who}"
+        if state.get("po_number"):
+            head += f" against {state['po_number']}"
+        if state.get("po_match") not in (None, "printed"):
+            head += f"\n\nPO found by **{state['po_match']}** match: the printed number was {fields['po_number']['text']!r}"
+        if (state.get("vendor_match") or {}).get("method") == "fuzzy":
+            m = state["vendor_match"]
+            head += f"\n\nVendor matched fuzzily to **{m['name']}** (score {m['score']})"
+        po_number = state.get("po_number")
+        po = CONTEXT.purchasing.purchase_order(po_number).model_dump(mode="json") if po_number else None
+        reviewing = False
+    rows = [
+        [name, (fields.get(name) or {}).get("text"), (fields.get(name) or {}).get("value"),
+         round((fields.get(name) or {}).get("confidence", 0), 2), name in state.get("verified", [])]
+        for name in FIELDS
+    ] if fields else [[name, (state.get("raw") or {}).get(name), None, None, False] for name in FIELDS]
+    po_rows = [[k, str(v)] for k, v in po.items()] if po else []
+    return (
+        head + label,
+        gr.Dataframe(value=rows, headers=["field", "printed", "value", "confidence", "reviewer typed"]),
+        gr.Dataframe(value=po_rows, headers=["purchase order", ""]),
+        field_boxes(DATA / record["file"], fields),
+        config,
+        record,
+        gr.update(visible=reviewing),
+    )
+
+
+def field_boxes(path: Path, fields: dict[str, Any]) -> tuple[Image.Image, list]:
+    scale = VIEW_DPI / 72
+    with pymupdf.open(path) as pdf:
+        pixmap = pdf[0].get_pixmap(dpi=VIEW_DPI)  # synthetic invoices are one page
+    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    boxes = [
+        (tuple(round(v * scale) for v in f["bbox"]), name)
+        for name, f in fields.items()
+        if f and f.get("bbox") and f.get("page") == 1
+    ]
+    return image, boxes
+
+
+def reset_database() -> str:
+    Path(agent.DEFAULT_DB).unlink(missing_ok=True)
+    agent.open_purchasing.cache_clear()
+    agent.vendor_index.cache_clear()
+    return "Working database reset to the frozen copy."
+
+
+SOURCES = ["fields from labels (no API calls)", "extract with Claude"]
+
+
 def run_files() -> list[str]:
     return sorted((p.name for p in RUNS.glob("extraction_*.jsonl")), reverse=True) if RUNS.exists() else []
 
@@ -165,6 +266,32 @@ def build() -> gr.Blocks:
                 image = gr.AnnotatedImage(label="Located fields", scale=3)
                 table = gr.Dataframe(label="Fields", scale=2, wrap=True)
             run.click(fn=extract, inputs=[choice, upload], outputs=[image, table, status])
+
+        with gr.Tab("Match & review"):
+            with gr.Row():
+                m_choice = gr.Dropdown(choices=list(RECORDS), label="Synthetic invoice", scale=3)
+                source = gr.Radio(SOURCES, value=SOURCES[0], label="Fields", scale=2)
+            with gr.Row():
+                m_run = gr.Button("Run", variant="primary")
+                reset = gr.Button("Reset database")
+            outcome = gr.Markdown()
+            with gr.Group(visible=False) as review_box:
+                with gr.Row():
+                    action = gr.Radio(["approve", "reject", "correct", "pick_po"], value="approve", label="Decision")
+                    field = gr.Dropdown(list(FIELDS), label="Field (correct)")
+                    value = gr.Textbox(label="Value (correct / pick_po)")
+                    reviewer = gr.Textbox(value="demo", label="Reviewer")
+                send = gr.Button("Submit review", variant="primary")
+            with gr.Row():
+                m_image = gr.AnnotatedImage(label="Fields on the page", scale=3)
+                with gr.Column(scale=2):
+                    m_fields = gr.Dataframe(label="Invoice", wrap=True)
+                    m_po = gr.Dataframe(label="Purchase order")
+            thread, current = gr.State(), gr.State()
+            outputs = [outcome, m_fields, m_po, m_image, thread, current, review_box]
+            m_run.click(fn=match, inputs=[m_choice, source], outputs=outputs)
+            send.click(fn=resume, inputs=[thread, current, action, field, value, reviewer], outputs=outputs)
+            reset.click(fn=reset_database, outputs=outcome)
 
         with gr.Tab("Eval runs"):
             run_choice = gr.Dropdown(choices=run_files(), label="Run", value=next(iter(run_files()), None))

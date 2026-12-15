@@ -10,3 +10,4 @@ wheels/
 # Generated data
 /data/
 .idea/
+.langgraph_api/

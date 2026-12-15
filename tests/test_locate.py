@@ -3,7 +3,15 @@ from conftest import one_page, word
 
 from invoice_agent.document import Source
 from invoice_agent.extract import number_words
-from invoice_agent.locate import LABELS, Location, Method, field_confidence, from_citation, locate, same_text
+from invoice_agent.locate import (
+    LABELS,
+    Location,
+    Method,
+    field_confidence,
+    from_citation,
+    locate,
+    same_text,
+)
 
 DOC = one_page(
     [

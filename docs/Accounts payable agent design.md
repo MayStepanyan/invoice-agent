@@ -53,7 +53,7 @@ Open purchase orders sit in a SQLite database with vendor, amount, currency and 
 
 &#91;embedded content: invoice matching flow · 1 decision, 2 fallbacks\]
 
-- **Tolerance**: an amount passes if it is within both 1% and 5.00, whichever is stricter. The limits live in the ledger's `config` table, so the agent and the eval labels use the same values. A currency mismatch is a hard fail, never "out of tolerance".
+- **Tolerance**: an amount passes if it is within both 1% and 5.00, whichever is stricter. The limits live in the purchasing database's `config` table, so the agent and the eval labels use the same values. A currency mismatch is a hard fail, never "out of tolerance".
 - **Unreadable or wrong PO number**: on scans, re-OCR the cropped region with changed settings (upscaled crop, single-line mode `--psm 7`, a character whitelist for PO numbers), then fuzzy match. Digital PDFs skip re-OCR.
 - **Corroboration**: a fuzzy match counts only if vendor and amount also agree, so a typo cannot land on a neighbouring PO.
 - **Nothing found**: a filtered SQL query finds the vendor's open POs within the amount tolerance; the top candidates go to the reviewer.
@@ -92,7 +92,7 @@ The eval set is what makes this project stand out, so it is built early, not at 
 - **Generator**: `synthetic/` uses [formfill](https://github.com/MayStepanyan/formfill) to render invoices from HTML layouts with Faker values, with exact ground truth for every field: value, printed text and box.
 - **One vendor, one layout**: each vendor keeps its layout, invoice number format, PO wording and PO position (header table, its own line, or footer only) across all its invoices, as real vendors do. Some print their own order number next to the PO as a decoy. This is what vendor memory learns.
 - **Digital and scanned**: about 40% stay digital PDFs; the rest become image-only scanned PDFs, most with rotation, blur, noise and JPEG artefacts.
-- **Ledger**: the POs and the vendor table come from the same ground truth. Every invoice bills one fictional buyer, and subtotal plus tax equals the total to the cent.
+- **Purchasing database**: the POs and the vendor table come from the same ground truth. Every invoice bills one fictional buyer, and subtotal plus tax equals the total to the cent.
 - **Planted cases**: clean match, amount within tolerance, PO typo, amount over tolerance, wrong currency, PO already paid, no PO in the database, no PO printed, and duplicates re-scanned with different noise. Each invoice's label states the expected decision, the reason and the PO it should match. Decoy POs with nearby amounts and look-alike vendor names make candidate search and vendor matching non-trivial.
 - **Splits**: train, dev and test split by vendor, so dev and test layouts are never seen in training. Within a vendor, invoices are ordered by date, so memory learns only from earlier ones.
 - **Sizes**: a demo set of 5 vendors × 6 invoices by default; an eval set of about 50 × 20.

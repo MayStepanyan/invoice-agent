@@ -8,12 +8,17 @@ read value against the cited words.
 from __future__ import annotations
 
 import base64
+import time
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import anthropic
+from langsmith import get_current_run_tree, traceable
 from pydantic import BaseModel, Field
 
 from invoice_agent.document import Document
+from invoice_agent.prompts import Prompts
+from invoice_agent.prompts import load as load_prompts
 
 MODEL = "claude-haiku-5-5"
 
@@ -68,7 +73,7 @@ def number_words(document: Document) -> NumberedWords:
 class Extractor(Protocol):
     """The two model calls; tests swap in a fake."""
 
-    def read(self, document: Document) -> RawFields: ...
+    def read(self, document: Document, hints: str | None = None) -> RawFields: ...
 
     def locate(self, document: Document, fields: RawFields, numbered: NumberedWords) -> Citations: ...
 
@@ -77,50 +82,23 @@ class RefusedError(RuntimeError):
     """The model declined to answer."""
 
 
-READ_SYSTEM = """\
-You read vendor invoices sent to the buyer's accounts payable team. You get the page images and \
-their text; the text comes from the PDF or from OCR and may hold OCR errors, so trust the image.
-
-Copy each value exactly as printed: keep its separators, prefixes and symbols, do not reformat, \
-correct or translate it. Use null when the invoice does not print the field.
-
-- vendor_name: the company that issued the invoice and is owed the money, usually in the header \
-or letterhead. Not the "Bill to" / "Customer" party, which is the buyer.
-- invoice_number: the vendor's number for this invoice ("Invoice #", "Invoice No.", "Number").
-- po_number: the buyer's purchase order number ("PO", "Purchase Order", "Order No.", "Your \
-order", "Your reference", "Customer PO"), wherever it is printed, footer included. Not the \
-vendor's own sales order, job, delivery or order-confirmation number.
-- total_amount: the final amount due, tax included ("Total", "Amount due", "Balance due"); never \
-the subtotal, net amount or tax line. The number only, without the currency.
-- currency: the currency code or symbol printed with the total ("USD", "$", "£"). If none is \
-printed next to it, the one in the amount column header.
-"""
-
-LOCATE_SYSTEM = """\
-You locate values that were already read from an invoice. The values are final: do not re-read, \
-correct, add or skip any.
-
-The text lists every word with a number: [12]1,440.00 means the word "1,440.00" is word 12. \
-Lines follow the printed rows. Use the page images to see which row and block each value belongs \
-to, and the text to cite its words. Use only numbers from the text.
-
-For each listed field, give word_ids: the numbers of the value's own words, never its label. \
-When the same text is printed more than once, cite the copy the field means: the total on the \
-"Total" row, not the subtotal; the currency next to the total, not in a column header. When a \
-word holds the value together with other characters, like "$2,488.63" for the currency "$", cite \
-that word. If the value's words are not in the text, return [].
+PLAIN_SYSTEM = """\
+Read this vendor invoice and return its fields as printed. Use null for a field it does not print.
 """
 
 
-def read_prompt(document: Document) -> str:
-    """Text sent after the page images in the read call."""
-    return f"Text of the pages:\n\n{document.text}\n\nRead the invoice fields."
+def read_prompt(document: Document, hints: str | None = None, prompts: Prompts | None = None) -> str:
+    """Text sent after the page images in the read call; `hints` are notes kept about this vendor."""
+    prompts = prompts or load_prompts()
+    notes = prompts.read_notes.format(hints=hints) if hints else ""
+    return prompts.read.format(notes=notes, text=document.text)
 
 
-def locate_prompt(fields: RawFields, numbered: NumberedWords) -> str:
+def locate_prompt(fields: RawFields, numbered: NumberedWords, prompts: Prompts | None = None) -> str:
     """Text sent after the page images in the locate call: the numbered words and the values to cite."""
+    prompts = prompts or load_prompts()
     values = "\n".join(f"- {name}: {value}" for name, value in fields.model_dump().items() if value is not None)
-    return f"Text with word numbers:\n\n{numbered.text}\n\nFields to locate:\n{values}\n\nCite the word numbers of every listed field."
+    return prompts.locate.format(numbered=numbered.text, values=values)
 
 
 def page_images(document: Document) -> list[dict[str, Any]]:
@@ -133,28 +111,65 @@ def page_images(document: Document) -> list[dict[str, Any]]:
     return blocks
 
 
-class ClaudeExtractor:
-    """`Extractor` on the Claude API, with structured outputs for both calls."""
+class Call(BaseModel):
+    """Usage of one API call, for the cost and latency report."""
 
-    def __init__(self, client: anthropic.Anthropic | None = None, model: str = MODEL) -> None:
+    name: Literal["read", "locate", "plain"]
+    model: str
+    input_tokens: int
+    output_tokens: int
+    seconds: float
+
+
+class ClaudeExtractor:
+    """`Extractor` on the Claude API, with structured outputs for both calls.
+
+    `calls` collects every call's usage until `take_calls`; `prompt_version` None means the released one.
+    """
+
+    def __init__(
+        self, client: anthropic.Anthropic | None = None, model: str = MODEL, prompt_version: str | None = None
+    ) -> None:
         self.client = client or anthropic.Anthropic()
         self.model = model
+        self.prompts = load_prompts(prompt_version)
+        self.calls: list[Call] = []
 
-    def read(self, document: Document) -> RawFields:
-        content = [*page_images(document), {"type": "text", "text": read_prompt(document)}]
-        return self.ask(document=document, system=READ_SYSTEM, content=content, schema=RawFields)
+    def read(self, document: Document, hints: str | None = None) -> RawFields:
+        content = [*page_images(document), {"type": "text", "text": read_prompt(document, hints, self.prompts)}]
+        return self.ask(source=document.path, name="read", system=self.prompts.read_system, content=content, schema=RawFields)
 
     def locate(self, document: Document, fields: RawFields, numbered: NumberedWords) -> Citations:
-        content = [*page_images(document), {"type": "text", "text": locate_prompt(fields=fields, numbered=numbered)}]
-        return self.ask(document=document, system=LOCATE_SYSTEM, content=content, schema=Citations)
+        content = [*page_images(document), {"type": "text", "text": locate_prompt(fields, numbered, self.prompts)}]
+        return self.ask(
+            source=document.path, name="locate", system=self.prompts.locate_system, content=content, schema=Citations
+        )
 
-    def ask[T: BaseModel](self, document: Document, system: str, content: list[dict[str, Any]], schema: type[T]) -> T:
+    def read_plain(self, path: Path) -> RawFields:
+        """Baseline for the cost report: the PDF straight to the model, no OCR, word numbers or validation."""
+        data = base64.standard_b64encode(path.read_bytes()).decode()
+        content = [
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}},
+            {"type": "text", "text": "Read the invoice fields."},
+        ]
+        return self.ask(source=path, name="plain", system=PLAIN_SYSTEM, content=content, schema=RawFields)
+
+    def take_calls(self) -> list[Call]:
+        """Calls since the last take, e.g. one invoice's."""
+        calls, self.calls = self.calls, []
+        return calls
+
+    @traceable(run_type="llm", process_inputs=lambda i: trace_inputs(i), metadata={"ls_provider": "anthropic"})
+    def ask[T: BaseModel](
+        self, source: Path, name: Literal["read", "locate", "plain"], system: str, content: list[dict[str, Any]], schema: type[T]
+    ) -> T:
         """One call, answered in `schema`.
 
         Raises:
             RefusedError: The model declined.
             ValueError: No answer in the schema, e.g. cut off at max_tokens.
         """
+        start = time.perf_counter()
         response = self.client.messages.parse(
             model=self.model,
             max_tokens=2048,
@@ -162,8 +177,37 @@ class ClaudeExtractor:
             messages=[{"role": "user", "content": content}],
             output_format=schema,
         )
+        usage = response.usage
+        # Recorded before the checks below: a refused or cut-off call is still billed.
+        self.calls.append(
+            Call(
+                name=name,
+                model=self.model,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                seconds=time.perf_counter() - start,
+            )
+        )
+        if run := get_current_run_tree():
+            run.set(
+                metadata={"ls_model_name": self.model, "prompt_version": "plain" if name == "plain" else self.prompts.version},
+                usage_metadata={
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "total_tokens": usage.input_tokens + usage.output_tokens,
+                },
+            )
         if response.stop_reason == "refusal":
-            raise RefusedError(f"{document.path.name}: {response.stop_details}")
+            raise RefusedError(f"{source.name}: {response.stop_details}")
         if response.parsed_output is None:
-            raise ValueError(f"{document.path.name}: no structured output (stop_reason={response.stop_reason})")
+            raise ValueError(f"{source.name}: no structured output (stop_reason={response.stop_reason})")
         return response.parsed_output
+
+
+def trace_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
+    """The prompt without page images or PDF: base64 would bloat every trace."""
+    content = [b for b in inputs["content"] if b["type"] == "text"]
+    return {
+        "document": str(inputs["source"]),
+        "messages": [{"role": "system", "content": inputs["system"]}, {"role": "user", "content": content}],
+    }

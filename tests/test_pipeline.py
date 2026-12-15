@@ -32,7 +32,7 @@ class Fake:
         self.fields, self.cite = fields, cite
         self.located = False
 
-    def read(self, document: Document) -> RawFields:
+    def read(self, document: Document, hints: str | None = None) -> RawFields:
         return self.fields
 
     def locate(self, document: Document, fields: RawFields, numbered: NumberedWords) -> Citations:
