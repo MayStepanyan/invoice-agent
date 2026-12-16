@@ -65,7 +65,7 @@ Python 3.14, [uv](https://docs.astral.sh/uv/), `tesseract-ocr`.
 
 ```sh
 uv sync
-cp .env.example .env   # ANTHROPIC_API_KEY, or INVOICE_AGENT_LLM=bedrock + AWS creds
+cp .env.example .env   # ANTHROPIC_API_KEY; LangSmith keys for traces
 
 uv run --env-file .env invoice-agent data/synthetic/invoices/003_masthead_0001.pdf
 uv run --group demo --env-file .env python -m demo.app   # UI
