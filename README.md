@@ -15,6 +15,7 @@ flowchart LR
     vendor -.-> review
     dup -.-> review
     match -.-> review
+    approve -.->|"PO used meanwhile"| review
     review -->|approve| approve
     review -->|reject| reject
     review -->|"correct / pick PO"| validate

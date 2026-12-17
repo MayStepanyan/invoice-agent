@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS decisions (
     reason TEXT,
     decided_by TEXT NOT NULL
 );
+-- Two invoices racing for one PO: the second approval fails here, not in a check before it.
+CREATE UNIQUE INDEX IF NOT EXISTS one_approval_per_po ON decisions (po_number) WHERE decision = 'approved';
 CREATE TABLE IF NOT EXISTS corrections (
     id INTEGER PRIMARY KEY,
     doc_id TEXT NOT NULL,
@@ -171,13 +173,25 @@ class PurchasingDB:
         po_number: str | None,
         reason: str | None,
         decided_by: str,
-    ) -> None:
-        """Store the final decision; a later one for the same doc replaces it."""
-        with self._connect() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO decisions VALUES (?, ?, ?, ?, ?)",
-                (doc_id, decision, po_number, reason, decided_by),
-            )
+    ) -> str | None:
+        """Store the final decision, replacing the doc's earlier one.
+
+        Returns the other doc whose approval already used the PO, in which case nothing is stored.
+        Not INSERT OR REPLACE: on the PO index that would delete the other doc's approval.
+        """
+        try:
+            with self._connect() as db:
+                db.execute(
+                    """INSERT INTO decisions VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT (doc_id) DO UPDATE SET decision = excluded.decision,
+                         po_number = excluded.po_number, reason = excluded.reason, decided_by = excluded.decided_by""",
+                    (doc_id, decision, po_number, reason, decided_by),
+                )
+        except sqlite3.IntegrityError as error:
+            if "decisions.po_number" not in str(error) or po_number is None:
+                raise
+            return self.po_used_by(po_number, doc_id)
+        return None
 
     def log_correction(self, doc_id: str, field: str, old: str | None, new: str, reviewer: str) -> None:
         """Append a reviewer's field correction to the audit log."""

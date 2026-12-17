@@ -92,7 +92,6 @@ class InvoiceWorkflow:
             ("match_po", "approve"),
         ]:
             graph.add_conditional_edges(node, _next_or_review(nxt), [nxt, "review"])
-        graph.add_edge("approve", END)
         graph.add_edge("reject", END)
         return graph.compile(checkpointer=checkpointer, store=store)
 
@@ -210,26 +209,33 @@ class InvoiceWorkflow:
                 update={"detail": f"invalid review answer: {error.errors()[0]['msg']}"},
             )
         if answer.action is ReviewAction.APPROVE:
-            # Another invoice may have used the PO up while this one waited.
-            if state.po_number and (holder := self.db.po_used_by(state.po_number, state.doc_id)):
-                return Command(
-                    goto="review",
-                    update=_fail(ReviewReason.PO_TAKEN, f"{state.po_number} was approved for {holder}", po_number=None),
-                )
             return Command(goto="approve", update={"decided_by": answer.reviewer})
         if answer.action is ReviewAction.REJECT:
             return Command(goto="reject", update={"decided_by": answer.reviewer})
         return Command(goto="validate", update=self._apply_correction(state, answer, runtime.store))
 
-    def approve(self, state: InvoiceState, runtime: Runtime) -> Update:
-        """Record the approval; hints served and not corrected count as confirmed."""
+    def approve(self, state: InvoiceState, runtime: Runtime) -> Command[Literal["review", "__end__"]]:
+        """Record the approval, unless another invoice used the PO first; uncorrected hints count as confirmed."""
         decided_by = state.decided_by or "agent"
+        if holder := self.db.record_decision(
+            state.doc_id, Decision.APPROVED, state.po_number, state.reason, decided_by
+        ):
+            invoice, vendor_id = _invoice(state), state.vendor_id
+            assert vendor_id
+            candidates = POMatcher(self.db.tolerance()).candidates(invoice, self.db.open_purchase_orders(vendor_id))
+            update = _fail(
+                ReviewReason.PO_TAKEN,
+                f"{state.po_number} was approved for {holder}",
+                po_number=None,
+                po_match=None,
+                po_candidates=candidates,
+            )
+            return Command(goto="review", update=update)
         unchanged_hints = set(state.hints) - set(state.verified)
         if runtime.store and unchanged_hints and state.vendor_id == state.hint_vendor_id:
             assert state.vendor_id
             VendorMemory(runtime.store).confirm(state.vendor_id, unchanged_hints, state.doc_id)
-        self.db.record_decision(state.doc_id, Decision.APPROVED, state.po_number, state.reason, decided_by)
-        return {"decision": Decision.APPROVED, "decided_by": decided_by}
+        return Command(goto=END, update={"decision": Decision.APPROVED, "decided_by": decided_by})
 
     def reject(self, state: InvoiceState) -> Update:
         """Record the rejection and drop the invoice number from duplicate checks."""

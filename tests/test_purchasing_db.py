@@ -84,6 +84,14 @@ def test_approval_uses_up_the_po(db: PurchasingDB) -> None:
     assert db.po_used_by("PO-2", "d3") is None
 
 
+def test_one_approval_per_po(db: PurchasingDB) -> None:
+    assert db.record_decision("d1", "approved", "PO-1", None, "agent") is None
+    assert db.record_decision("d2", "approved", "PO-1", None, "ann") == "d1"
+    assert db.record_decision("d1", "approved", "PO-1", None, "ann") is None  # rerun of the holder
+    assert decisions(db) == [("d1", "PO-1")]
+    assert db.record_decision("d2", "rejected", "PO-1", None, "ann") is None  # only approvals use a PO up
+
+
 def test_forget_invoice_frees_the_number(db: PurchasingDB) -> None:
     db.register_invoice("V1", "INV-1", "d1")
     db.forget_invoice("d1")
