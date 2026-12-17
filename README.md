@@ -24,9 +24,10 @@ flowchart LR
   words each came from.
 - **validate**: code parses amounts and currencies; confidence comes from checks, not the model.
 - **identify vendor**: exact name, else a fuzzy match that is clearly ahead of the runner-up.
-- **check duplicate**: same vendor + invoice number seen before → review.
-- **match PO**: same currency, amount within 1% / 5.00. A PO number up to two typos off counts only
-  if it is the one open PO whose amount fits.
+- **check duplicate**: same vendor + invoice number seen before, unless rejected → review.
+- **match PO**: same currency, amount within 1% of the total, capped at 5.00. A printed PO number
+  up to two typos off counts only if it is the one open PO whose amount fits. A PO a reviewer types
+  is taken as typed. Approval uses the PO up; nothing is held while an invoice waits in review.
 - **review**: LangGraph interrupt. Approve, reject, correct a field or pick a PO.
 
 Corrections feed **vendor memory**: after 3 consistent ones, a reading hint for that vendor goes

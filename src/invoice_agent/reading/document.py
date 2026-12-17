@@ -12,8 +12,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from invoice_agent.domain.invoice import Box
 
-PO_WHITELIST = "PO-#:0123456789 "
-
 _OCR_DPI = 300
 _FLATTEN_BLUR = 40  # px at _OCR_DPI; well above a glyph, so the blur keeps the background only
 # The API scales images down to about 1568 px on the long edge; an A4 page at 130 DPI is just under.
@@ -22,8 +20,6 @@ _LLM_IMAGE_DPI = 130
 # and real text, even full of amounts and codes, is mostly letters and digits.
 _MIN_TEXT_CHARS = 20
 _MIN_ALNUM_SHARE = 0.5
-_REREAD_DPI = 600
-_REREAD_PAD = 4.0  # points around the box, so OCR sees whole glyphs
 
 
 class TextSource(StrEnum):
@@ -86,22 +82,6 @@ def load_document(path: str | Path) -> Document:
     with pymupdf.open(path) as pdf:
         pages = [_load_page(page) for page in pdf]
     return Document(path=path, pages=pages)
-
-
-def reread_region(path: str | Path, page_number: int, bbox: Box, whitelist: str = PO_WHITELIST) -> str:
-    """OCR one line again: upscaled crop, single-line mode, restricted characters.
-
-    For a scanned PO number that matched nothing; page-wide OCR misreads digits that this recovers.
-    """
-    x0, y0, x1, y1 = bbox
-    pad = _REREAD_PAD
-    with pymupdf.open(path) as pdf:
-        page = pdf[page_number - 1]
-        clip = pymupdf.Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad) & page.rect
-        pixmap = page.get_pixmap(dpi=_REREAD_DPI, clip=clip, colorspace=pymupdf.csGRAY)
-    image = _flatten(Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples))
-    config = f"--psm 7 -c tessedit_char_whitelist={whitelist.replace(' ', '')}"
-    return pytesseract.image_to_string(image, config=config).strip()
 
 
 def _load_page(page: pymupdf.Page) -> Page:
