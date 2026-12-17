@@ -25,7 +25,6 @@ class POMatchMethod(StrEnum):
     """How the matched PO was found; anything but PRINTED means the printed number was not in the ledger."""
 
     PRINTED = "printed"
-    REREAD = "reread"  # second OCR pass over the PO's box on a scan
     NEAR_NUMBER = "fuzzy"  # up to two typos off, corroborated by currency and amount
 
 
@@ -49,8 +48,6 @@ class InvoiceState(BaseModel):
     extraction_errors: list[str] = []
     verified: list[FieldName] = []  # fields a reviewer typed in
     invoice: Invoice | None = None
-    # A PO printed on one of these pages gets a second, closer OCR read.
-    scanned_pages: list[int] = []
 
     # Memory
     # Vendor named in the page text before the read, whose hints were used.
@@ -60,7 +57,7 @@ class InvoiceState(BaseModel):
     # Matching
     vendor_id: str | None = None
     vendor_match: VendorMatchInfo | None = None
-    po_number: str | None = None  # set only while this invoice holds the PO's claim
+    po_number: str | None = None  # the matched PO; approval uses it up
     po_match: POMatchMethod | None = None
     po_candidates: list[POCandidate] = []
     vendor_candidates: list[VendorCandidate] = []

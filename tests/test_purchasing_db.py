@@ -38,9 +38,9 @@ def db(frozen: Path) -> PurchasingDB:
     return PurchasingDB(frozen)
 
 
-def claims(db: PurchasingDB) -> list[tuple[str, str]]:
+def decisions(db: PurchasingDB) -> list[tuple[str, str]]:
     with sqlite3.connect(db.path) as conn:
-        return conn.execute("SELECT po_number, doc_id FROM po_claims ORDER BY po_number").fetchall()
+        return conn.execute("SELECT doc_id, po_number FROM decisions ORDER BY doc_id").fetchall()
 
 
 def test_missing_file_is_not_created(tmp_path: Path) -> None:
@@ -51,10 +51,10 @@ def test_missing_file_is_not_created(tmp_path: Path) -> None:
 def test_working_copy_leaves_the_frozen_file_alone(frozen: Path, tmp_path: Path) -> None:
     before = frozen.read_bytes()
     work = PurchasingDB.working_copy(frozen, tmp_path / "agent" / "work.sqlite")
-    work.claim("PO-1", "d1")
+    work.record_decision("d1", "approved", "PO-1", None, "agent")
     assert frozen.read_bytes() == before
-    again = PurchasingDB.working_copy(frozen, work.path)  # existing copy kept, claim and all
-    assert claims(again) == [("PO-1", "d1")]
+    again = PurchasingDB.working_copy(frozen, work.path)  # existing copy kept, decisions and all
+    assert decisions(again) == [("d1", "PO-1")]
 
 
 def test_reads(db: PurchasingDB) -> None:
@@ -74,25 +74,28 @@ def test_reads(db: PurchasingDB) -> None:
     assert db.purchase_order("PO-9") is None
 
 
-def test_open_purchase_orders_skip_closed_and_others_claims(db: PurchasingDB) -> None:
-    assert [p.po_number for p in db.open_purchase_orders("V1", "d1")] == [
-        "PO-1",
-        "PO-2",
-    ]
-    db.claim("PO-1", "d1")
-    assert [p.po_number for p in db.open_purchase_orders("V1", "d1")] == ["PO-1", "PO-2"]  # own claim
-    assert [p.po_number for p in db.open_purchase_orders("V1", "d2")] == ["PO-2"]
+def test_approval_uses_up_the_po(db: PurchasingDB) -> None:
+    assert [p.po_number for p in db.open_purchase_orders("V1")] == ["PO-1", "PO-2"]
+    db.record_decision("d1", "rejected", "PO-2", None, "ann")
+    db.record_decision("d2", "approved", "PO-1", None, "agent")
+    assert [p.po_number for p in db.open_purchase_orders("V1")] == ["PO-2"]
+    assert db.po_used_by("PO-1", "d3") == "d2"
+    assert db.po_used_by("PO-1", "d2") is None  # its own approval
+    assert db.po_used_by("PO-2", "d3") is None
 
 
-def test_claim_first_wins_and_release_frees(db: PurchasingDB) -> None:
-    assert db.claim("PO-1", "d1") == "d1"
-    assert db.claim("PO-1", "d2") == "d1"
-    assert db.claim("PO-1", "d1") == "d1"  # rerun
-    assert db.claim("PO-2", "d1") == "d1"  # moving the claim drops PO-1
-    assert claims(db) == [("PO-2", "d1")]
-    db.release_claims("d1")
-    assert claims(db) == []
-    assert db.claim("PO-2", "d2") == "d2"
+def test_one_approval_per_po(db: PurchasingDB) -> None:
+    assert db.record_decision("d1", "approved", "PO-1", None, "agent") is None
+    assert db.record_decision("d2", "approved", "PO-1", None, "ann") == "d1"
+    assert db.record_decision("d1", "approved", "PO-1", None, "ann") is None  # rerun of the holder
+    assert decisions(db) == [("d1", "PO-1")]
+    assert db.record_decision("d2", "rejected", "PO-1", None, "ann") is None  # only approvals use a PO up
+
+
+def test_forget_invoice_frees_the_number(db: PurchasingDB) -> None:
+    db.register_invoice("V1", "INV-1", "d1")
+    db.forget_invoice("d1")
+    assert db.register_invoice("V1", "INV-1", "d2") is None
 
 
 def test_register_invoice_flags_duplicates(db: PurchasingDB) -> None:

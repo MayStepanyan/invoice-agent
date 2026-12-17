@@ -3,7 +3,7 @@
     uv run python -m evals.matching --split dev                   # fields from the labels: no API calls
     uv run python -m evals.matching --split dev --source extract  # real extraction, two calls per invoice
 
-Invoices run in each vendor's date order on a copy of the purchasing database, so duplicates and PO claims see
+Invoices run in each vendor's date order on a copy of the purchasing database, so duplicates and used-up POs see
 the earlier invoices. An interrupt counts as the decision `review`; nobody answers it here.
 """
 

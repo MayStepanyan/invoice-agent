@@ -95,11 +95,10 @@ def agent(db_path: Path) -> Agent:
     return Agent(db_path)
 
 
-def test_clean_match_is_approved_and_claims_the_po(agent: Agent) -> None:
+def test_clean_match_is_approved(agent: Agent) -> None:
     out = agent.run("d1")
     assert not out.interrupts
     assert out.value.decision == "approved" and out.value.decided_by == "agent"
-    assert agent.query("SELECT * FROM po_claims") == [("PO-551203", "d1")]
     assert agent.query("SELECT decision, po_number FROM decisions") == [("approved", "PO-551203")]
 
 
@@ -136,19 +135,30 @@ def test_duplicate_invoice_number(agent: Agent) -> None:
     assert "d1" in out.interrupts[0].value["detail"]
 
 
-def test_second_invoice_on_a_claimed_po(agent: Agent) -> None:
+def test_second_invoice_on_a_used_po(agent: Agent) -> None:
     agent.run("d1")
-    assert reason(agent.run("d2", invoice_number="INV-2")) == "po_belongs_to_other_vendor_or_invoice"
+    out = agent.run("d2", invoice_number="INV-2")
+    assert reason(out) == "po_belongs_to_other_vendor_or_invoice"
+    assert "d1" in out.interrupts[0].value["detail"]
 
 
-def test_po_stays_claimed_during_review_and_is_freed_on_reject(agent: Agent) -> None:
+def test_po_in_review_blocks_nothing(agent: Agent) -> None:
     assert reason(agent.run("d1", total_amount="1500.00")) == "amount_out_of_tolerance"
-    assert reason(agent.run("d2", invoice_number="INV-2")) == "po_belongs_to_other_vendor_or_invoice"
+    assert not agent.run("d2", invoice_number="INV-2").interrupts
 
-    out = agent.resume("d1", action="reject", reviewer="ann")
-    assert out.value.decision == "rejected"
-    assert agent.query("SELECT * FROM po_claims") == []
-    assert not agent.run("d3", invoice_number="INV-3").interrupts
+
+def test_reviewer_approval_rechecks_the_po(agent: Agent) -> None:
+    agent.run("d1", total_amount="1500.00")
+    agent.run("d2", invoice_number="INV-2")
+    out = agent.resume("d1", action="approve", reviewer="ann")
+    assert reason(out) == "po_belongs_to_other_vendor_or_invoice"
+    assert agent.query("SELECT doc_id FROM decisions") == [("d2",)]
+
+
+def test_reject_frees_the_invoice_number(agent: Agent) -> None:
+    agent.run("d1", total_amount="1500.00")
+    assert agent.resume("d1", action="reject", reviewer="ann").value.decision == "rejected"
+    assert not agent.run("d2").interrupts
 
 
 def test_reviewer_approves_over_a_failed_check(agent: Agent) -> None:
@@ -181,13 +191,12 @@ def test_pick_po_when_none_was_printed(agent: Agent) -> None:
     out = agent.resume("d1", action="pick_po", reviewer="ann", value="PO-551203")
     assert out.value.decision == "approved"
     assert out.value.invoice.po_number.confidence == 1.0
-    assert agent.query("SELECT * FROM po_claims") == [("PO-551203", "d1")]
 
 
-def test_correction_to_another_po_moves_the_claim(agent: Agent) -> None:
-    agent.run("d1", total_amount="1500.00")
-    assert reason(agent.resume("d1", action="pick_po", reviewer="ann", value="PO-000006")) == "amount_out_of_tolerance"
-    assert agent.query("SELECT * FROM po_claims") == [("PO-000006", "d1")]
+def test_reviewer_po_is_taken_as_typed(agent: Agent) -> None:
+    agent.run("d1", po_number=None)
+    out = agent.resume("d1", action="pick_po", reviewer="ann", value="PO-551208")  # one digit from PO-551203
+    assert reason(out) == "no_open_po"
 
 
 def test_invalid_answer_asks_again(agent: Agent) -> None:
@@ -250,11 +259,3 @@ def test_no_po_printed_offers_candidates(agent: Agent) -> None:
         "within_tolerance": True,
     }
     assert "PO-000004" not in {c["po_number"] for c in found}  # USD
-
-
-def test_scanned_po_is_reread(agent: Agent, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("invoice_agent.agent.workflow.reread_region", lambda *a, **k: "PO 551203")
-    state = read_state("d1", po_number="PO 5##2#3")  # three digits lost: too far for the typo match
-    state.scanned_pages = [1]
-    out = agent.invoke("d1", state)
-    assert (out.value.po_number, out.value.po_match) == ("PO-551203", "reread")

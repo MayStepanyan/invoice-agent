@@ -26,7 +26,7 @@ from invoice_agent.agent.state import (
     VendorMatchInfo,
 )
 from invoice_agent.config import open_db
-from invoice_agent.domain.invoice import Invoice, canonical_po
+from invoice_agent.domain.invoice import Invoice
 from invoice_agent.memory.vendor_memory import VendorMemory
 from invoice_agent.purchasing.database import PurchasingDB
 from invoice_agent.purchasing.models import PurchaseOrder
@@ -36,7 +36,7 @@ from invoice_agent.purchasing.po_matching import (
     low_confidence_fields,
 )
 from invoice_agent.purchasing.vendors import FuzzyVendorIndex, VendorMatcher
-from invoice_agent.reading.document import Document, load_document, reread_region
+from invoice_agent.reading.document import Document, load_document
 from invoice_agent.reading.llm import (
     ClaudeFieldReader,
     FieldReader,
@@ -92,7 +92,6 @@ class InvoiceWorkflow:
             ("match_po", "approve"),
         ]:
             graph.add_conditional_edges(node, _next_or_review(nxt), [nxt, "review"])
-        graph.add_edge("approve", END)
         graph.add_edge("reject", END)
         return graph.compile(checkpointer=checkpointer, store=store)
 
@@ -106,7 +105,6 @@ class InvoiceWorkflow:
         vendor = self.vendors.find_in_text(document.pages[0].text.splitlines())
         hints = VendorMemory(runtime.store).served_hints(vendor.vendor_id) if runtime.store and vendor else []
         update: Update = {
-            "scanned_pages": document.scanned_pages,
             "hint_vendor_id": vendor.vendor_id if vendor else None,
             "hints": {h.field: h.render() for h in hints},
         }
@@ -172,22 +170,18 @@ class InvoiceWorkflow:
         return {}
 
     def match_po(self, state: InvoiceState) -> Update:
-        """Find and claim the PO, then compare currency and amount. The claim holds through review."""
-        invoice, doc_id, vendor_id = _invoice(state), state.doc_id, state.vendor_id
+        """Find the PO, then compare currency and amount. Nothing is held: approval uses the PO up."""
+        invoice, vendor_id = _invoice(state), state.vendor_id
         assert vendor_id
         matcher = POMatcher(self.db.tolerance())
         po, how = self._find_po(state, invoice, matcher)
 
-        if reason := matcher.check_po(invoice, vendor_id, po):
-            self.db.release_claims(doc_id)
-            candidates = matcher.candidates(invoice, self.db.open_purchase_orders(vendor_id, doc_id))
-            return _fail(
-                reason,
-                po.po_number if po else None,
-                po_number=None,
-                po_match=None,
-                po_candidates=candidates,
-            )
+        reason, detail = matcher.check_po(invoice, vendor_id, po), po.po_number if po else None
+        if po and not reason and (holder := self.db.po_used_by(po.po_number, state.doc_id)):
+            reason, detail = ReviewReason.PO_TAKEN, f"{po.po_number} was approved for {holder}"
+        if reason:
+            candidates = matcher.candidates(invoice, self.db.open_purchase_orders(vendor_id))
+            return _fail(reason, detail, po_number=None, po_match=None, po_candidates=candidates)
         assert po is not None
 
         found: Update = {
@@ -195,12 +189,6 @@ class InvoiceWorkflow:
             "po_match": how,
             "po_candidates": [],
         }
-        if (holder := self.db.claim(po.po_number, doc_id)) != doc_id:
-            return _fail(
-                ReviewReason.PO_TAKEN,
-                f"{po.po_number} is claimed by {holder}",
-                **found | {"po_number": None},
-            )
         if reason := matcher.check_amount(invoice, po):
             detail = f"invoice {invoice.total_amount.value} {invoice.currency.value}, PO {po.amount} {po.currency}"
             return _fail(reason, detail, **found)
@@ -226,19 +214,32 @@ class InvoiceWorkflow:
             return Command(goto="reject", update={"decided_by": answer.reviewer})
         return Command(goto="validate", update=self._apply_correction(state, answer, runtime.store))
 
-    def approve(self, state: InvoiceState, runtime: Runtime) -> Update:
-        """Record the approval; hints served and not corrected count as confirmed."""
+    def approve(self, state: InvoiceState, runtime: Runtime) -> Command[Literal["review", "__end__"]]:
+        """Record the approval, unless another invoice used the PO first; uncorrected hints count as confirmed."""
         decided_by = state.decided_by or "agent"
+        if holder := self.db.record_decision(
+            state.doc_id, Decision.APPROVED, state.po_number, state.reason, decided_by
+        ):
+            invoice, vendor_id = _invoice(state), state.vendor_id
+            assert vendor_id
+            candidates = POMatcher(self.db.tolerance()).candidates(invoice, self.db.open_purchase_orders(vendor_id))
+            update = _fail(
+                ReviewReason.PO_TAKEN,
+                f"{state.po_number} was approved for {holder}",
+                po_number=None,
+                po_match=None,
+                po_candidates=candidates,
+            )
+            return Command(goto="review", update=update)
         unchanged_hints = set(state.hints) - set(state.verified)
         if runtime.store and unchanged_hints and state.vendor_id == state.hint_vendor_id:
             assert state.vendor_id
             VendorMemory(runtime.store).confirm(state.vendor_id, unchanged_hints, state.doc_id)
-        self.db.record_decision(state.doc_id, Decision.APPROVED, state.po_number, state.reason, decided_by)
-        return {"decision": Decision.APPROVED, "decided_by": decided_by}
+        return Command(goto=END, update={"decision": Decision.APPROVED, "decided_by": decided_by})
 
     def reject(self, state: InvoiceState) -> Update:
-        """Record the rejection and free any PO this invoice claimed."""
-        self.db.release_claims(state.doc_id)
+        """Record the rejection and drop the invoice number from duplicate checks."""
+        self.db.forget_invoice(state.doc_id)
         self.db.record_decision(
             state.doc_id,
             Decision.REJECTED,
@@ -253,15 +254,15 @@ class InvoiceWorkflow:
     def _find_po(
         self, state: InvoiceState, invoice: Invoice, matcher: POMatcher
     ) -> tuple[PurchaseOrder | None, POMatchMethod | None]:
-        """Printed number, else a closer OCR read of a scanned PO box, else the one PO a digit away."""
+        """Printed number, else the one open PO a typo away. A reviewer's number is taken as typed."""
         if invoice.po_number is None:
             return None, None
         if po := self.db.purchase_order(invoice.po_number.value):
             return po, POMatchMethod.PRINTED
-        if (reread := _reread_po(state, invoice)) and (po := self.db.purchase_order(reread)):
-            return po, POMatchMethod.REREAD
+        if "po_number" in state.verified:
+            return None, None
         assert state.vendor_id
-        if po := matcher.near_number(invoice, self.db.open_purchase_orders(state.vendor_id, state.doc_id)):
+        if po := matcher.near_number(invoice, self.db.open_purchase_orders(state.vendor_id)):
             return po, POMatchMethod.NEAR_NUMBER
         return None, None
 
@@ -376,11 +377,3 @@ def _next_or_review(next_node: str):
 def _load(path: str) -> Document:
     # Extraction and a later correction both need the words; OCR takes seconds a page.
     return load_document(path)
-
-
-def _reread_po(state: InvoiceState, invoice: Invoice) -> str | None:
-    field = invoice.po_number
-    if field is None or field.page not in state.scanned_pages or field.bbox is None:
-        return None
-    po = canonical_po(reread_region(state.path, field.page, field.bbox))
-    return po if po and po != field.value else None

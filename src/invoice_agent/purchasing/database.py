@@ -24,10 +24,6 @@ CREATE TABLE IF NOT EXISTS seen_invoices (
     doc_id TEXT NOT NULL,
     PRIMARY KEY (vendor_id, invoice_number)
 );
-CREATE TABLE IF NOT EXISTS po_claims (
-    po_number TEXT PRIMARY KEY,
-    doc_id TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS decisions (
     doc_id TEXT PRIMARY KEY,
     decision TEXT NOT NULL CHECK (decision IN ('approved', 'rejected')),
@@ -35,6 +31,8 @@ CREATE TABLE IF NOT EXISTS decisions (
     reason TEXT,
     decided_by TEXT NOT NULL
 );
+-- Two invoices racing for one PO: the second approval fails here, not in a check before it.
+CREATE UNIQUE INDEX IF NOT EXISTS one_approval_per_po ON decisions (po_number) WHERE decision = 'approved';
 CREATE TABLE IF NOT EXISTS corrections (
     id INTEGER PRIMARY KEY,
     doc_id TEXT NOT NULL,
@@ -119,17 +117,27 @@ class PurchasingDB:
             ).fetchone()
         return _to_purchase_order(row) if row else None
 
-    def open_purchase_orders(self, vendor_id: str, doc_id: str) -> list[PurchaseOrder]:
-        """The vendor's open POs that no other invoice holds."""
+    def open_purchase_orders(self, vendor_id: str) -> list[PurchaseOrder]:
+        """The vendor's open POs that no approved invoice has used."""
         with self._connect() as db:
             rows = db.execute(
                 f"""SELECT {_PO_COLUMNS} FROM purchase_orders
                    WHERE vendor_id = ? AND status = 'open'
-                     AND po_number NOT IN (SELECT po_number FROM po_claims WHERE doc_id != ?)
+                     AND po_number NOT IN (SELECT po_number FROM decisions
+                                           WHERE decision = 'approved' AND po_number IS NOT NULL)
                    ORDER BY po_number""",
-                (vendor_id, doc_id),
+                (vendor_id,),
             ).fetchall()
         return [_to_purchase_order(row) for row in rows]
+
+    def po_used_by(self, po_number: str, doc_id: str) -> str | None:
+        """The other approved invoice that used up this PO, or None."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT doc_id FROM decisions WHERE decision = 'approved' AND po_number = ? AND doc_id != ?",
+                (po_number, doc_id),
+            ).fetchone()
+        return row["doc_id"] if row else None
 
     # The agent's records
 
@@ -153,23 +161,10 @@ class PurchasingDB:
             ).fetchone()["doc_id"]
         return owner if owner != doc_id else None
 
-    def claim(self, po_number: str, doc_id: str) -> str:
-        """Lock the PO for `doc_id`, dropping the doc's claim on any other PO; returns the holder.
-
-        One transaction, so of two invoices claiming the same PO only the first gets it.
-        """
+    def forget_invoice(self, doc_id: str) -> None:
+        """Drop a rejected doc's invoice number, so the vendor can resend it corrected."""
         with self._connect() as db:
-            db.execute(
-                "DELETE FROM po_claims WHERE doc_id = ? AND po_number != ?",
-                (doc_id, po_number),
-            )
-            db.execute("INSERT OR IGNORE INTO po_claims VALUES (?, ?)", (po_number, doc_id))
-            return db.execute("SELECT doc_id FROM po_claims WHERE po_number = ?", (po_number,)).fetchone()["doc_id"]
-
-    def release_claims(self, doc_id: str) -> None:
-        """Free every PO this document holds."""
-        with self._connect() as db:
-            db.execute("DELETE FROM po_claims WHERE doc_id = ?", (doc_id,))
+            db.execute("DELETE FROM seen_invoices WHERE doc_id = ?", (doc_id,))
 
     def record_decision(
         self,
@@ -178,13 +173,25 @@ class PurchasingDB:
         po_number: str | None,
         reason: str | None,
         decided_by: str,
-    ) -> None:
-        """Store the final decision; a later one for the same doc replaces it."""
-        with self._connect() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO decisions VALUES (?, ?, ?, ?, ?)",
-                (doc_id, decision, po_number, reason, decided_by),
-            )
+    ) -> str | None:
+        """Store the final decision, replacing the doc's earlier one.
+
+        Returns the other doc whose approval already used the PO, in which case nothing is stored.
+        Not INSERT OR REPLACE: on the PO index that would delete the other doc's approval.
+        """
+        try:
+            with self._connect() as db:
+                db.execute(
+                    """INSERT INTO decisions VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT (doc_id) DO UPDATE SET decision = excluded.decision,
+                         po_number = excluded.po_number, reason = excluded.reason, decided_by = excluded.decided_by""",
+                    (doc_id, decision, po_number, reason, decided_by),
+                )
+        except sqlite3.IntegrityError as error:
+            if "decisions.po_number" not in str(error) or po_number is None:
+                raise
+            return self.po_used_by(po_number, doc_id)
+        return None
 
     def log_correction(self, doc_id: str, field: str, old: str | None, new: str, reviewer: str) -> None:
         """Append a reviewer's field correction to the audit log."""
